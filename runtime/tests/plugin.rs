@@ -178,6 +178,23 @@ fn run(arch: Arch) {
         .run_dex_static(&dex, "Lplugin/Orchestrator;", "dscale", &[Value::Int(4)])
         .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
     assert_eq!(dscale.unwrap().as_i32(), 10000);
+
+    // dispatch(cmd): a dense switch (packed-switch) routing to a native call. dispatch(2) ->
+    // doCommand(30,2) = 30002; a key with no case takes the default, -1.
+    let d2 = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "dispatch", &[Value::Int(2)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(d2.unwrap().as_i32(), 30002);
+    let d_def = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "dispatch", &[Value::Int(5)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(d_def.unwrap().as_i32(), -1);
+
+    // classify(n): sparse, non-contiguous keys (sparse-switch). classify(100) = 200; a miss -> 0.
+    let c = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "classify", &[Value::Int(100)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(c.unwrap().as_i32(), 200);
+    let c_def = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "classify", &[Value::Int(7)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(c_def.unwrap().as_i32(), 0);
+
+    // wide6(10): a six-argument call compiles to invoke-static/range. 10+11+12+13+14+15 = 75.
+    let w6 = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "wide6", &[Value::Int(10)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(w6.unwrap().as_i32(), 75);
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

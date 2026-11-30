@@ -160,4 +160,45 @@ public class Orchestrator {
         v = v * 2.5 + 0.5;
         return (int) v;
     }
+
+    // A command dispatcher. A dense, contiguous switch compiles to packed-switch — the control flow
+    // a real orchestrator uses to route a command code to its handler.
+    public static int dispatch(int cmd) {
+        switch (cmd) {
+            case 0:
+                return doCommand(10, 0);
+            case 1:
+                return doCommand(20, 1);
+            case 2:
+                return doCommand(30, 2);
+            case 3:
+                return doCommand(40, 3);
+            default:
+                return -1;
+        }
+    }
+
+    // A six-argument call: more than the five a 35c invoke can encode, so d8 emits the /range form
+    // (invoke-static/range over six consecutive registers).
+    static int plus6(int a, int b, int c, int d, int e, int f) {
+        return a + b + c + d + e + f;
+    }
+
+    public static int wide6(int n) {
+        return plus6(n, n + 1, n + 2, n + 3, n + 4, n + 5);
+    }
+
+    // Sparse, non-contiguous keys compile to sparse-switch.
+    public static int classify(int n) {
+        switch (n) {
+            case 1:
+                return 100;
+            case 100:
+                return 200;
+            case 1000:
+                return 300;
+            default:
+                return 0;
+        }
+    }
 }

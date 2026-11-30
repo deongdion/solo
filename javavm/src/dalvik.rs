@@ -12,9 +12,10 @@
 //! and cmp{l,g}-{float,double}, if-test/if-testz/goto, invoke-static/direct/virtual/interface,
 //! new-instance, array-length, new-array of any element type and the full aget/aput and iget/iput
 //! families (int/wide/object/boolean/byte/char/short), const-string, sget/sput with an automatic
-//! `<clinit>`, throw/move-exception with the code item's try/catch table, and return(-wide/-object/
-//! -void). `filled-new-array`, `packed/sparse-switch` and `invoke-*/range` are not yet; an
-//! unsupported opcode stops with an error naming it.
+//! `<clinit>`, throw/move-exception with the code item's try/catch table, goto(/16/32),
+//! packed/sparse-switch, filled-new-array, invoke-*/range, and return(-wide/-object/-void). An
+//! unsupported opcode stops with an error naming it (array index and null-reference faults are
+//! still fatal rather than catchable Java exceptions).
 
 use std::collections::{HashMap, HashSet};
 
@@ -373,8 +374,67 @@ impl<'a> Interpreter<'a> {
                     set(&mut regs, a_nib, Slot::Obj(Some(id)))?;
                     pc += 2;
                 }
+                // filled-new-array {vC..vG}, type@BBBB (35c): a new array of the given element type
+                // holding the argument registers in order; the result is read with move-result-object.
+                0x24 => {
+                    let count = ((unit >> 12) & 0xf) as usize;
+                    let ty = self.dex.type_name(insns[pc + 1] as u32)?.to_string();
+                    let regs_unit = insns[pc + 2];
+                    let arg_regs = [
+                        (regs_unit & 0xf) as u32,
+                        ((regs_unit >> 4) & 0xf) as u32,
+                        ((regs_unit >> 8) & 0xf) as u32,
+                        ((regs_unit >> 12) & 0xf) as u32,
+                        a_nib,
+                    ];
+                    let id = self.rt.new_array(&ty, count as i32).map_err(DalvikError::Runtime)?;
+                    for (i, &r) in arg_regs.iter().take(count).enumerate() {
+                        let v = get(&regs, r)?;
+                        self.rt.aput(id, i as i32, v).map_err(DalvikError::Runtime)?;
+                    }
+                    result = Some(Slot::Obj(Some(id)));
+                    pc += 3;
+                }
                 0x28 => pc = (pc as i64 + sign_extend(aa, 8) as i64) as usize, // goto +AA
                 0x29 => pc = (pc as i64 + insns[pc + 1] as i16 as i64) as usize, // goto/16
+                // goto/32 +AAAAAAAA (30t): a 32-bit signed branch offset in code units.
+                0x2a => {
+                    let off = insns[pc + 1] as i32 | ((insns[pc + 2] as i32) << 16);
+                    pc = (pc as i64 + off as i64) as usize;
+                }
+                // packed-switch / sparse-switch vAA, +BBBBBBBB (31t): the operand is a code-unit
+                // offset to a payload table; the matched target is relative to the switch itself, and
+                // a miss falls through to the next instruction (the switch is three units long).
+                0x2b | 0x2c => {
+                    let key = geti(&regs, aa)?;
+                    let off = insns[pc + 1] as i32 | ((insns[pc + 2] as i32) << 16);
+                    let payload = (pc as i64 + off as i64) as usize;
+                    let read32 = |at: usize| -> Result<i32> {
+                        let lo = *insns.get(at).ok_or(DalvikError::BadPc { at, len: insns.len() })?;
+                        let hi = *insns.get(at + 1).ok_or(DalvikError::BadPc { at: at + 1, len: insns.len() })?;
+                        Ok(lo as i32 | ((hi as i32) << 16))
+                    };
+                    let size = *insns.get(payload + 1).ok_or(DalvikError::BadPc { at: payload + 1, len: insns.len() })? as usize;
+                    let target = if op == 0x2b {
+                        // packed: first_key (s32) then `size` targets; the key indexes directly.
+                        let first = read32(payload + 2)?;
+                        let idx = key.wrapping_sub(first);
+                        if idx >= 0 && (idx as usize) < size {
+                            Some(read32(payload + 4 + idx as usize * 2)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        // sparse: `size` keys (s32) then `size` targets, parallel and key-sorted.
+                        let keys = payload + 2;
+                        let targets = keys + size * 2;
+                        (0..size).find(|&i| read32(keys + i * 2).map(|k| k == key).unwrap_or(false)).map(|i| read32(targets + i * 2)).transpose()?
+                    };
+                    match target {
+                        Some(t) => pc = (pc as i64 + t as i64) as usize,
+                        None => pc += 3,
+                    }
+                }
                 0x32..=0x37 => {
                     let off = insns[pc + 1] as i16 as i64;
                     if compare(op - 0x32, geti(&regs, a_nib)?, geti(&regs, b_nib)?) {
@@ -477,6 +537,29 @@ impl<'a> Interpreter<'a> {
                     ];
                     let args: Vec<Slot> = arg_regs.iter().take(count as usize).map(|&r| get(&regs, r)).collect::<Result<_>>()?;
                     match self.invoke(method, &args, op == 0x71) {
+                        Ok(r) => {
+                            result = r;
+                            pc += 3;
+                        }
+                        Err(DalvikError::Thrown(exc)) => match self.find_handler(code, pc, exc) {
+                            Some(addr) => {
+                                caught = Some(exc);
+                                pc = addr as usize;
+                            }
+                            None => return Err(DalvikError::Thrown(exc)),
+                        },
+                        Err(e) => return Err(e),
+                    }
+                }
+                // invoke-{virtual,super,direct,static,interface}/range {vCCCC..}, meth@BBBB (3rc):
+                // the same call, but the argument registers are AA consecutive ones from a 16-bit
+                // base, so a call with more than five arguments (or d8's range form) works.
+                0x74..=0x78 => {
+                    let count = aa; // AA is the register count for /range
+                    let method = insns[pc + 1] as u32;
+                    let first = insns[pc + 2] as u32;
+                    let args: Vec<Slot> = (0..count).map(|i| get(&regs, first + i)).collect::<Result<_>>()?;
+                    match self.invoke(method, &args, op == 0x76) {
                         Ok(r) => {
                             result = r;
                             pc += 3;
@@ -1103,5 +1186,32 @@ mod tests {
         // dscale(4): 4000 * 2.5 + 0.5 = 10000.5 -> 10000 (int-to-double, mul/add-double, double-to-int).
         let dscale = interp.call_static("Lplugin/Orchestrator;", "dscale", &[Slot::Int(4)]).unwrap();
         assert!(matches!(dscale, Some(Slot::Int(10000))), "got {dscale:?}");
+    }
+
+    #[test]
+    fn runs_packed_and_sparse_switch() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        // dispatch: a dense switch (packed-switch). dispatch(2) -> doCommand(30,2) = 30002; miss -> -1.
+        assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "dispatch", &[Slot::Int(2)]).unwrap(), Some(Slot::Int(30002))));
+        assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "dispatch", &[Slot::Int(5)]).unwrap(), Some(Slot::Int(-1))));
+        // classify: sparse, non-contiguous keys (sparse-switch). classify(100) = 200; miss -> 0.
+        assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "classify", &[Slot::Int(100)]).unwrap(), Some(Slot::Int(200))));
+        assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "classify", &[Slot::Int(7)]).unwrap(), Some(Slot::Int(0))));
+    }
+
+    #[test]
+    fn runs_invoke_range() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        // wide6(10) calls plus6 with six consecutive registers (invoke-static/range):
+        // 10+11+12+13+14+15 = 75.
+        assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "wide6", &[Slot::Int(10)]).unwrap(), Some(Slot::Int(75))));
     }
 }
