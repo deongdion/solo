@@ -272,3 +272,23 @@ fn dev_pmsg0_is_a_sink_arm64() {
 fn dev_pmsg0_is_a_sink_arm32() {
     pmsg0_sink(Arch::Arm32);
 }
+
+/// /proc/stat is readable even before a device profile is installed: libc's own startup reads it,
+/// which happens before any profile. refresh_proc seeds a minimal valid one if absent; a later
+/// profile replaces it with the full per-core version.
+fn proc_stat_seeded(arch: Arch) {
+    let Some((mut emu, libc)) = emulator(arch) else { return };
+    let stat = read_file(&mut emu, libc, "/proc/stat");
+    assert!(stat.contains("cpu "), "no aggregate cpu line: {stat}");
+    assert!(stat.contains("btime "), "no btime: {stat}");
+}
+
+#[test]
+fn proc_stat_is_seeded_before_a_profile_arm64() {
+    proc_stat_seeded(Arch::Arm64);
+}
+
+#[test]
+fn proc_stat_is_seeded_before_a_profile_arm32() {
+    proc_stat_seeded(Arch::Arm32);
+}

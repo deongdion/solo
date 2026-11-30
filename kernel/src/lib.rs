@@ -1311,6 +1311,14 @@ Uid:	{uid}	{uid}	{uid}	{uid}
         let auxv = self.proc_auxv(memory.address_bits() > 32);
         self.vfs.add_file("/proc/self/auxv", auxv.clone());
         self.vfs.add_file(&format!("/proc/{pid}/auxv"), auxv);
+        // The system-wide /proc/stat. A device profile installs the authoritative version (every
+        // core, the real boot time) after libc loads; but libc's own startup reads /proc/stat first,
+        // before any profile. Seed a minimal valid one if none is present yet, so that early read
+        // succeeds -- and only then, so a later profile's version is never clobbered on the next open.
+        if self.vfs.lookup("/proc/stat").is_none() {
+            let stat = "cpu  0 0 0 0 0 0 0 0 0 0\ncpu0 0 0 0 0 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 1420070400\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n";
+            self.vfs.add_file("/proc/stat", stat.as_bytes().to_vec());
+        }
     }
 
     /// The process's auxiliary vector, as `/proc/self/auxv`. Native code (e.g. ML Kit) opens it to
