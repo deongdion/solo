@@ -60,6 +60,12 @@ pub fn install(vm: &mut Vm, cpu: &mut dyn Cpu, native: &[u64], invoke: &[u64]) -
     Ok(())
 }
 
+/// The bare JNI method descriptor, with ART's fast-JNI markers removed: a leading `!` requests a
+/// `@FastNative` binding and `!!` a `@CriticalNative` one. RegisterNatives accepts either form.
+fn fast_native_desc(desc: &str) -> &str {
+    desc.trim_start_matches('!')
+}
+
 fn fault(function: &'static str, f: ArgFault) -> JniError {
     JniError::Misuse { function, problem: format!("argument read failed at {:#x}", f.0) }
 }
@@ -663,6 +669,10 @@ pub fn dispatch(vm: &mut Vm, cpu: &mut dyn Cpu, slot: usize) -> Result<Action, J
                 };
                 let (name_at, desc_at, function) = (read(entry)?, read(entry + word)?, read(entry + 2 * word)?);
                 let (name, desc) = (c.cstring(name_at)?, c.cstring(desc_at)?);
+                // ART marks a @FastNative method with a leading `!` on the signature and a
+                // @CriticalNative one with `!!`; strip the marker so the descriptor parses and later
+                // dispatch (which uses the bare signature) matches.
+                let desc = fast_native_desc(&desc).to_string();
                 if crate::MethodSig::parse(&desc).is_none() || function == 0 {
                     let class_name = c.vm.class_name(id).to_string();
                     c.throw("java/lang/NoSuchMethodError", &format!("{class_name}.{name}{desc}"));
@@ -923,5 +933,19 @@ pub fn describe(vm: &Vm, value: Value) -> String {
             _ => format!("<{}>", vm.object_class(id).map(|c| vm.class_name(c).to_string()).unwrap_or_default()),
         },
         other => format!("{other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fast_native_desc;
+
+    #[test]
+    fn strips_art_fast_native_markers() {
+        // A @CriticalNative method's signature arrives as "!!(J)Z", a @FastNative one as "!(J)Z".
+        assert_eq!(fast_native_desc("!(J)Z"), "(J)Z");
+        assert_eq!(fast_native_desc("!!(J)Z"), "(J)Z");
+        // An ordinary descriptor is untouched.
+        assert_eq!(fast_native_desc("(Landroid/graphics/Path;IF)J"), "(Landroid/graphics/Path;IF)J");
     }
 }
