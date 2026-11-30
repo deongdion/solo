@@ -72,7 +72,7 @@ pub fn provided_family(symbol: &str) -> Option<&'static str> {
         Some("libjnigraphics.so")
     } else if ["AMedia", "AImage", "AImageReader", "ANdkMedia"].iter().any(|p| is_ndk(p)) {
         Some("libmediandk.so")
-    } else if ["AAsset", "ANativeWindow", "ANativeActivity", "AInputQueue", "ALooper", "AConfiguration", "ASensor", "AMotionEvent", "AKeyEvent", "AStorageManager", "AObbInfo", "ATrace"]
+    } else if ["AAsset", "ANativeWindow", "ANativeActivity", "AInputQueue", "ALooper", "AConfiguration", "ASensor", "AMotionEvent", "AKeyEvent", "AStorageManager", "AObbInfo", "ATrace", "AChoreographer", "AHardwareBuffer", "APerformanceHint"]
         .iter()
         .any(|p| is_ndk(p))
     {
@@ -418,6 +418,9 @@ mod tests {
             ("AAssetManager_open", "libandroid.so"),
             ("ANativeWindow_lock", "libandroid.so"),
             ("ASensorManager_getInstance", "libandroid.so"),
+            ("AChoreographer_getInstance", "libandroid.so"),
+            ("AChoreographer_postFrameCallback", "libandroid.so"),
+            ("AHardwareBuffer_allocate", "libandroid.so"),
             ("AMediaCodec_createDecoderByType", "libmediandk.so"),
         ] {
             assert_eq!(provided_family(symbol), Some(lib), "{symbol}");
