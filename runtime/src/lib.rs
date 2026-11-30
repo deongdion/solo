@@ -450,9 +450,27 @@ impl Emulator {
     pub fn load(&mut self, name: &str) -> Result<usize, Error> {
         let mut hooks = host::LinkHooks { host: &mut self.host };
         let loaded = self.linker.load(self.cpu.as_mut(), &self.resolver, &mut hooks, name)?;
+        self.serve_library_files();
         self.unpack_baselines(&loaded.init_order)?;
         self.run_init(&loaded.init_order)?;
         Ok(loaded.module)
+    }
+
+    /// Serves each loaded library at the device path it maps from (what `dladdr`, `dl_iterate_phdr`
+    /// and `/proc/self/maps` report), so code that opens its own path — a self-checksumming
+    /// anti-tamper library does — reads the real bytes, as on a device. Lazy (the host file is read
+    /// on open, not copied now), and run before init so a library's own `JNI_OnLoad` sees it.
+    fn serve_library_files(&mut self) {
+        let is64 = self.arch() == Arch::Arm64;
+        let entries: Vec<(String, String)> =
+            self.linker.modules.iter().map(|m| (m.name.clone(), m.path.clone())).collect();
+        for (name, host) in entries {
+            if host.is_empty() {
+                continue;
+            }
+            let guest = self.kernel.guest_library_path(&name, is64);
+            self.kernel.vfs.add_library(&guest, PathBuf::from(host));
+        }
     }
 
     fn run_init(&mut self, order: &[usize]) -> Result<(), Error> {

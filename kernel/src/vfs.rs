@@ -38,12 +38,24 @@ pub struct Vfs {
     root: Option<PathBuf>,
     /// Files created or written by the guest, and virtual files the runtime provides.
     overlay: HashMap<String, Vec<u8>>,
+    /// Loaded libraries served at their device path (`/system/lib64/libc.so`, `/data/app/.../x.so`),
+    /// mapped to the host file to read on open. Lazy, so a 150 MB library is not copied into memory
+    /// unless the guest actually reads it (self-checksumming anti-tamper code does).
+    libraries: HashMap<String, PathBuf>,
     removed: Vec<String>,
 }
 
 impl Vfs {
     pub fn new(root: Option<PathBuf>) -> Vfs {
-        Vfs { root, overlay: HashMap::new(), removed: Vec::new() }
+        Vfs { root, overlay: HashMap::new(), libraries: HashMap::new(), removed: Vec::new() }
+    }
+
+    /// Serves `host` at the guest path `guest` (see `libraries`), so `open`/`stat` on the device
+    /// path a loaded library maps from reach its real bytes, as on a device.
+    pub fn add_library(&mut self, guest: &str, host: PathBuf) {
+        let guest = normalize(guest);
+        self.removed.retain(|p| *p != guest);
+        self.libraries.insert(guest, host);
     }
 
     pub fn add_file(&mut self, path: &str, data: Vec<u8>) {
@@ -83,7 +95,14 @@ impl Vfs {
         if let Some(data) = self.overlay.get(path) {
             return Some(Node::File(data.clone()));
         }
-        if path == "/" || self.overlay.keys().any(|k| k.starts_with(&format!("{path}/"))) {
+        if let Some(host) = self.libraries.get(path) {
+            return std::fs::read(host).ok().map(Node::File);
+        }
+        let prefix = format!("{path}/");
+        if path == "/"
+            || self.overlay.keys().any(|k| k.starts_with(&prefix))
+            || self.libraries.keys().any(|k| k.starts_with(&prefix))
+        {
             return Some(Node::Directory);
         }
         let host = self.host_path(path)?;

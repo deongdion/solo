@@ -159,6 +159,16 @@ fn run(arch: Arch) {
     assert!(maps.contains("/data/app/com.example.app-1/lib/"), "app lib not under /data/app:\n{maps}");
     assert!(!maps.lines().any(|l| l.ends_with("/system/lib64/libpacked.so") || l.ends_with("/system/lib/libpacked.so")));
 
+    // The device path a loaded library maps from is openable and reads its real bytes, as on a
+    // device: a self-checksumming anti-tamper library opens its own path (found measuring
+    // libqarantat). The intermediate directories resolve too.
+    let abi = if arch == Arch::Arm64 { "arm64-v8a" } else { "armeabi-v7a" };
+    let lib_path = format!("/data/app/com.example.app-1/lib/{abi}/libpacked.so");
+    let served = read_file(&mut emu, libc, &lib_path);
+    assert!(served.as_bytes().starts_with(b"\x7fELF"), "served library is not its ELF bytes");
+    let sys_lib = if arch == Arch::Arm64 { "/system/lib64/libc.so" } else { "/system/lib/libc.so" };
+    assert!(read_file(&mut emu, libc, sys_lib).as_bytes().starts_with(b"\x7fELF"), "system libc not served");
+
     // ptrace(PTRACE_TRACEME) succeeds (returns 0), as on a real undebugged process: an anti-debug
     // check that reads a failure as "already traced" must not fire, and it is not left unhandled.
     let nr_ptrace = if arch == Arch::Arm64 { 117 } else { 26 };
