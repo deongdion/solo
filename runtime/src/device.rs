@@ -34,6 +34,11 @@ impl Emulator {
         let arch = self.profile_arch();
         self.kernel.vfs.add_file("/proc/cpuinfo", profile.cpuinfo(arch).into_bytes());
         self.kernel.vfs.add_file("/proc/stat", profile.stat().into_bytes());
+        // Mirror the device properties into the VM so the Android framework models (Build,
+        // Settings) answer from the same device the native code reads through libc.
+        for (key, value) in profile.properties() {
+            self.vm.device_properties.insert(key.clone(), value.clone());
+        }
         let profile = Arc::new(profile);
         self.profile = Some(profile.clone());
 

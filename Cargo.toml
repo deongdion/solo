@@ -23,6 +23,8 @@ publish = false
 [workspace.dependencies]
 thiserror = "2"
 memchr = "2"
+regex = { version = "1", default-features = false, features = ["std", "unicode"] }
+flate2 = "1"
 machine = { path = "machine" }
 backend = { path = "backend" }
 dynarmicsys = { path = "dynarmicsys" }

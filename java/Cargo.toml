@@ -6,5 +6,7 @@ publish.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+regex.workspace = true
+flate2.workspace = true
 javavm.workspace = true
 device.workspace = true

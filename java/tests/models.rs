@@ -178,8 +178,8 @@ fn unknown_methods_stay_unhandled() {
     vm.policy = UnhandledPolicy::Stop;
     let s = string(&mut vm, "abc");
     let c = vm.class("java/lang/String");
-    let index = vm.method_id(c, "matches", "(Ljava/lang/String;)Z", false).unwrap();
+    let index = vm.method_id(c, "codePointAt", "(I)I", false).unwrap();
     let method = vm.method(index).unwrap().clone();
-    let error = vm.invoke(CallKind::Virtual, &method, s.object(), &[s]).unwrap_err();
-    assert_eq!(error.to_string(), "unhandled JNI callback: java/lang/String->matches(Ljava/lang/String;)Z");
+    let error = vm.invoke(CallKind::Virtual, &method, s.object(), &[Value::Int(0)]).unwrap_err();
+    assert_eq!(error.to_string(), "unhandled JNI callback: java/lang/String->codePointAt(I)I");
 }

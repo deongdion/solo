@@ -79,5 +79,27 @@ fn main() {
         }
     }
 
+    // libpdd_secure (Pinduoduo) registers DeviceNative.info(Context, long):String. It needs a
+    // Context and calls back into the Android framework; drive it under the record-and-continue
+    // policy so every framework callback it makes is listed (the surface a real run must answer).
+    if name == "libpdd_secure.so" {
+        use javavm::UnhandledPolicy;
+        use runtime::Value;
+        emu.vm.policy = UnhandledPolicy::Zero;
+        let ctx_class = emu.vm.class("android/app/Application");
+        let context = emu.vm.new_object(ctx_class);
+        emu.vm.pin(context);
+        let class = "com/xunmeng/pinduoduo/secure/DeviceNative";
+        for method in ["info", "info2"] {
+            match emu.call_static(class, method, "(Landroid/content/Context;J)Ljava/lang/String;", &[Value::Object(context), Value::Long(0)]) {
+                Ok(v) => {
+                    let s = v.object().and_then(|id| emu.vm.string(id));
+                    println!("DeviceNative.{method} -> {s:?}");
+                }
+                Err(e) => println!("DeviceNative.{method} stopped: {e}"),
+            }
+        }
+    }
+
     print!("{}", emu.summary());
 }

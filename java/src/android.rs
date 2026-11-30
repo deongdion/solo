@@ -1,0 +1,259 @@
+//! Android framework models (android.*, plus java.util.UUID): the JNI callbacks a device-identity
+//! SDK makes back into the platform — `Context.getSystemService`, `Settings.Secure.getString`, the
+//! `Build` fields, permission checks, `Debug.isDebuggerConnected`. Values come from the installed
+//! device profile (`vm.device_properties`) so the framework answers describe the same device the
+//! native code reads through libc. Methods are matched by name and descriptor (each framework
+//! method name is unique to its family), not by the receiver's concrete class.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use javavm::{Array, Call, FieldAccess, JResult, Value, Vm};
+
+use crate::lang::new_string;
+
+/// A java.util.UUID's 128 bits, as host data.
+#[derive(Clone)]
+struct Uuid(u128);
+
+/// A device property, or a neutral default when no profile is installed.
+fn prop<'a>(vm: &'a Vm, key: &str) -> Option<&'a str> {
+    vm.device_properties.get(key).map(String::as_str)
+}
+
+/// `android.os.Build` / `Build.VERSION` static fields, mapped to the properties that back them.
+fn build_field(class: &str, name: &str) -> Option<&'static str> {
+    Some(match (class, name) {
+        ("android/os/Build", "MODEL") => "ro.product.model",
+        ("android/os/Build", "MANUFACTURER") => "ro.product.manufacturer",
+        ("android/os/Build", "BRAND") => "ro.product.brand",
+        ("android/os/Build", "PRODUCT") => "ro.product.name",
+        ("android/os/Build", "DEVICE") => "ro.product.device",
+        ("android/os/Build", "BOARD") => "ro.product.board",
+        ("android/os/Build", "HARDWARE") => "ro.hardware",
+        ("android/os/Build", "FINGERPRINT") => "ro.build.fingerprint",
+        ("android/os/Build", "DISPLAY") => "ro.build.display.id",
+        ("android/os/Build", "ID") => "ro.build.id",
+        ("android/os/Build", "TAGS") => "ro.build.tags",
+        ("android/os/Build", "TYPE") => "ro.build.type",
+        ("android/os/Build", "BOOTLOADER") => "ro.bootloader",
+        ("android/os/Build", "SERIAL") => "ro.serialno",
+        ("android/os/Build", "HOST") => "ro.build.host",
+        ("android/os/Build", "USER") => "ro.build.user",
+        ("android/os/Build", "CPU_ABI") => "ro.product.cpu.abi",
+        ("android/os/Build", "CPU_ABI2") => "ro.product.cpu.abi2",
+        ("android/os/Build$VERSION", "RELEASE") => "ro.build.version.release",
+        ("android/os/Build$VERSION", "INCREMENTAL") => "ro.build.version.incremental",
+        ("android/os/Build$VERSION", "CODENAME") => "ro.build.version.codename",
+        ("android/os/Build$VERSION", "SECURITY_PATCH") => "ro.build.version.security_patch",
+        _ => return None,
+    })
+}
+
+/// The string value of a `Context.*_SERVICE` constant (`Context.getSystemService` keys on it).
+fn service_constant(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "TELEPHONY_SERVICE" => "phone",
+        "WIFI_SERVICE" => "wifi",
+        "CONNECTIVITY_SERVICE" => "connectivity",
+        "ACTIVITY_SERVICE" => "activity",
+        "WINDOW_SERVICE" => "window",
+        "SENSOR_SERVICE" => "sensor",
+        "LOCATION_SERVICE" => "location",
+        "ACCOUNT_SERVICE" => "account",
+        "POWER_SERVICE" => "power",
+        "AUDIO_SERVICE" => "audio",
+        "KEYGUARD_SERVICE" => "keyguard",
+        "CLIPBOARD_SERVICE" => "clipboard",
+        "INPUT_METHOD_SERVICE" => "input_method",
+        _ => return None,
+    })
+}
+
+/// The manager class `getSystemService(name)` returns for a service name.
+fn service_manager(name: &str) -> &'static str {
+    match name {
+        "phone" => "android/telephony/TelephonyManager",
+        "wifi" => "android/net/wifi/WifiManager",
+        "connectivity" => "android/net/ConnectivityManager",
+        "activity" => "android/app/ActivityManager",
+        "sensor" => "android/hardware/SensorManager",
+        "location" => "android/location/LocationManager",
+        "power" => "android/os/PowerManager",
+        "audio" => "android/media/AudioManager",
+        _ => "android/os/IInterface",
+    }
+}
+
+pub(crate) fn static_field(vm: &mut Vm, field: &FieldAccess) -> Option<Value> {
+    if field.this.is_some() {
+        return None;
+    }
+    match (field.class, field.name) {
+        ("android/content/Context", name) => service_constant(name).map(|s| new_string(vm, s)),
+        // The constant's value is the key passed to Settings.Secure.getString.
+        ("android/provider/Settings$Secure", "ANDROID_ID") => Some(new_string(vm, "android_id")),
+        ("android/os/Build$VERSION", "SDK_INT") => {
+            let sdk = prop(vm, "ro.build.version.sdk").and_then(|s| s.parse::<i32>().ok()).unwrap_or(23);
+            Some(Value::Int(sdk))
+        }
+        ("android/os/Build$VERSION", "SDK") => {
+            let sdk = prop(vm, "ro.build.version.sdk").unwrap_or("23").to_string();
+            Some(new_string(vm, &sdk))
+        }
+        (class, name) => {
+            let key = build_field(class, name)?;
+            let value = prop(vm, key).unwrap_or("unknown").to_string();
+            Some(new_string(vm, &value))
+        }
+    }
+}
+
+pub(crate) fn static_call(vm: &mut Vm, call: &Call, key: &str) -> JResult<Option<Value>> {
+    let a = call.args;
+    let text = |vm: &Vm, i: usize| a.get(i).and_then(|v| v.object()).and_then(|o| vm.string(o));
+    Ok(match (call.class, key) {
+        ("android/os/Debug", "isDebuggerConnected()Z") => Some(Value::Boolean(false)),
+        ("java/util/UUID", "randomUUID()Ljava/util/UUID;") => Some(Value::Object(new_uuid(vm))),
+        ("android/provider/Settings$Secure", "getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;")
+        | ("android/provider/Settings$System", "getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;") => {
+            let name = text(vm, 1).unwrap_or_default();
+            Some(secure_setting(vm, &name))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn instance(vm: &mut Vm, call: &Call, this: javavm::ObjectId, key: &str) -> JResult<Option<Value>> {
+    // UUID is the one android-model receiver identified by its data rather than its method name.
+    if let Some(&Uuid(bits)) = vm.host_data::<Uuid>(this) {
+        return Ok(match key {
+            "toString()Ljava/lang/String;" => Some(new_string(vm, &format_uuid(bits))),
+            "getMostSignificantBits()J" => Some(Value::Long((bits >> 64) as i64)),
+            "getLeastSignificantBits()J" => Some(Value::Long(bits as i64)),
+            "hashCode()I" => Some(Value::Int((bits ^ (bits >> 64)) as i32)),
+            _ => None,
+        });
+    }
+    let text = |vm: &Vm, i: usize| call.args.get(i).and_then(|v| v.object()).and_then(|o| vm.string(o));
+    Ok(match key {
+        // Context: hand back live manager/resolver objects and deny runtime permissions (a real
+        // process without the permission granted), so phone-state-gated paths take their fallback.
+        "getSystemService(Ljava/lang/String;)Ljava/lang/Object;" => {
+            let name = text(vm, 0).unwrap_or_default();
+            let class = service_manager(&name);
+            let id = vm.class(class);
+            Some(Value::Object(vm.new_object(id)))
+        }
+        "getContentResolver()Landroid/content/ContentResolver;" => Some(plain(vm, "android/content/ContentResolver")),
+        "getPackageManager()Landroid/content/pm/PackageManager;" => Some(plain(vm, "android/content/pm/PackageManager")),
+        "getApplicationContext()Landroid/content/Context;" | "getBaseContext()Landroid/content/Context;" => Some(Value::Object(this)),
+        "getContentResolver()Ljava/lang/Object;" => Some(plain(vm, "android/content/ContentResolver")),
+        "checkSelfPermission(Ljava/lang/String;)I"
+        | "checkCallingOrSelfPermission(Ljava/lang/String;)I"
+        | "checkPermission(Ljava/lang/String;II)I" => Some(Value::Int(-1)), // PackageManager.PERMISSION_DENIED
+        // TelephonyManager / WifiManager identity getters: empty when ungranted, as on a real
+        // device without READ_PHONE_STATE. Return the shapes a caller expects.
+        "getDeviceId()Ljava/lang/String;"
+        | "getImei()Ljava/lang/String;"
+        | "getSubscriberId()Ljava/lang/String;"
+        | "getSimSerialNumber()Ljava/lang/String;"
+        | "getLine1Number()Ljava/lang/String;" => Some(new_string(vm, "")),
+        "getSimOperator()Ljava/lang/String;"
+        | "getSimOperatorName()Ljava/lang/String;"
+        | "getNetworkOperator()Ljava/lang/String;"
+        | "getNetworkOperatorName()Ljava/lang/String;"
+        | "getNetworkCountryIso()Ljava/lang/String;"
+        | "getSimCountryIso()Ljava/lang/String;" => Some(new_string(vm, "")),
+        "getPhoneType()I" | "getSimState()I" | "getNetworkType()I" | "getDataActivity()I" | "getDataState()I" => Some(Value::Int(0)),
+        // Throwable.getStackTrace: an empty frame array (nothing to hide), which an anti-hook check
+        // reads as "not instrumented".
+        "getStackTrace()[Ljava/lang/StackTraceElement;" => {
+            Some(Value::Object(vm.new_array(Array::Object(vec![]), Some("java/lang/StackTraceElement"))))
+        }
+        _ => None,
+    })
+}
+
+/// A plain object of a named class.
+fn plain(vm: &mut Vm, class: &str) -> Value {
+    let id = vm.class(class);
+    Value::Object(vm.new_object(id))
+}
+
+/// Settings.Secure value for a key: a stable per-run ANDROID_ID, empty otherwise.
+fn secure_setting(vm: &mut Vm, name: &str) -> Value {
+    if name == "android_id" {
+        // 64 bits as 16 lowercase hex digits, as Settings.Secure returns it.
+        let id = prop(vm, "ro.serialno").map_or(0x9774d56d682e549c_u64, hash64);
+        return new_string(vm, &format!("{id:016x}"));
+    }
+    Value::Null
+}
+
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh random-looking (version-4) UUID object. Not a CSPRNG: identity SDKs only need a
+/// well-formed, distinct value per call.
+fn new_uuid(vm: &mut Vm) -> javavm::ObjectId {
+    let n = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let hi = u128::from(splitmix(n)) << 64;
+    let lo = u128::from(splitmix(n.wrapping_mul(0x9e3779b97f4a7c15)));
+    let mut bits = hi | lo;
+    bits &= !(0xf_u128 << 76); // clear version nibble (high nibble of byte 6)
+    bits |= 0x4_u128 << 76; // version 4
+    bits &= !(0x3_u128 << 62); // clear variant bits (top 2 of byte 8)
+    bits |= 0x2_u128 << 62; // RFC 4122 variant (10xx)
+    vm.new_host_object("java/util/UUID", Box::new(Uuid(bits)))
+}
+
+fn format_uuid(bits: u128) -> String {
+    let b = bits.to_be_bytes();
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+fn splitmix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e3779b97f4a7c15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+    z ^ (z >> 31)
+}
+
+fn hash64(s: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325_u64;
+    for byte in s.bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uuid_is_well_formed_version_4() {
+        let mut vm = Vm::new(0x1_0000_0000, 0x2_0000_0000);
+        crate::install(&mut vm);
+        let id = new_uuid(&mut vm);
+        let Some(&Uuid(bits)) = vm.host_data::<Uuid>(id) else { panic!("uuid data") };
+        let s = format_uuid(bits);
+        assert_eq!(s.len(), 36);
+        assert_eq!(&s[14..15], "4", "version nibble: {s}");
+        assert!(matches!(&s[19..20], "8" | "9" | "a" | "b"), "variant nibble: {s}");
+        // Distinct per call.
+        let other = new_uuid(&mut vm);
+        let Some(&Uuid(b2)) = vm.host_data::<Uuid>(other) else { panic!() };
+        assert_ne!(bits, b2);
+    }
+
+    #[test]
+    fn build_fields_map_to_properties() {
+        assert_eq!(build_field("android/os/Build", "MODEL"), Some("ro.product.model"));
+        assert_eq!(build_field("android/os/Build", "FINGERPRINT"), Some("ro.build.fingerprint"));
+        assert_eq!(build_field("android/os/Build", "NOT_A_FIELD"), None);
+        assert_eq!(service_constant("TELEPHONY_SERVICE"), Some("phone"));
+    }
+}

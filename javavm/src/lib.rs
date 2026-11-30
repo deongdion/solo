@@ -237,6 +237,9 @@ pub struct Vm {
     /// JVM system properties (`System.getProperty`), populated by the embedder (`os.arch` and the
     /// like). Distinct from Android's `__system_property_get`, which the runtime hooks in libc.
     pub system_properties: HashMap<String, String>,
+    /// Android system properties (`ro.*`, ...) from the installed device profile, so the Android
+    /// framework models (`Build`, `Settings`) answer from the same device the native code sees.
+    pub device_properties: HashMap<String, String>,
 }
 
 impl Vm {
@@ -274,6 +277,7 @@ impl Vm {
             caller: self.caller,
             clock: self.clock.clone(),
             system_properties: self.system_properties.clone(),
+            device_properties: self.device_properties.clone(),
         })
     }
 
@@ -304,6 +308,7 @@ impl Vm {
             caller: 0,
             clock: device::Clock::default(),
             system_properties: HashMap::new(),
+            device_properties: HashMap::new(),
         };
         // java/lang/Class must exist before any Class object can be made.
         let class_class = ClassId(0);

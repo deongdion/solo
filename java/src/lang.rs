@@ -233,7 +233,7 @@ fn charset_name(vm: &Vm, value: Value) -> Option<String> {
     vm.string(id).or_else(|| vm.host_data::<Charset>(id).map(|c| c.0.clone()))
 }
 
-fn new_string(vm: &mut Vm, text: &str) -> Value {
+pub(crate) fn new_string(vm: &mut Vm, text: &str) -> Value {
     Value::Object(vm.new_string(text))
 }
 
@@ -332,8 +332,44 @@ fn string_method(vm: &mut Vm, call: &Call, this: ObjectId, key: &str) -> JResult
                 None => units.len() as i32 - other.len() as i32,
             })
         }
+        "replaceAll(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;" | "replaceFirst(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;" => {
+            let pattern = String::from_utf16_lossy(&units_arg(vm, call, 0)?);
+            let replacement = String::from_utf16_lossy(&units_arg(vm, call, 1)?);
+            let input = String::from_utf16_lossy(&units);
+            let re = compile_regex(vm, &pattern)?;
+            let first = key.starts_with("replaceFirst");
+            let out = regex_replace(&re, &input, &replacement, first);
+            Value::Object(vm.new_string(&out))
+        }
+        "matches(Ljava/lang/String;)Z" => {
+            let pattern = String::from_utf16_lossy(&units_arg(vm, call, 0)?);
+            let input = String::from_utf16_lossy(&units);
+            // String.matches anchors the whole input, unlike Pattern.find.
+            let re = compile_regex(vm, &format!("^(?:{pattern})$"))?;
+            Value::Boolean(re.is_match(&input))
+        }
         _ => return Ok(None),
     }))
+}
+
+/// Compiles a Java regex, throwing `PatternSyntaxException` on a pattern the engine rejects. Java
+/// and Rust regex agree on the constructs device SDKs use (literals, `.`, `[...]`, `\d\w\s`,
+/// quantifiers, anchors, groups, alternation); a pattern using a feature only one side has (such as
+/// backreferences) is reported rather than silently mishandled.
+fn compile_regex(vm: &mut Vm, pattern: &str) -> JResult<regex::Regex> {
+    regex::Regex::new(pattern).map_err(|e| throw(vm, "java/util/regex/PatternSyntaxException", &e.to_string()))
+}
+
+/// Applies `String.replaceAll`/`replaceFirst` semantics: a replacement with no `$` or `\` is
+/// inserted literally (no group interpolation), otherwise `$n` group references apply.
+fn regex_replace(re: &regex::Regex, input: &str, replacement: &str, first: bool) -> String {
+    let literal = !replacement.contains(['$', '\\']);
+    let limit = if first { 1 } else { 0 };
+    if literal {
+        re.replacen(input, limit, regex::NoExpand(replacement)).into_owned()
+    } else {
+        re.replacen(input, limit, replacement).into_owned()
+    }
 }
 
 fn builder_method(vm: &mut Vm, call: &Call, this: ObjectId, key: &str) -> JResult<Option<Value>> {

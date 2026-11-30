@@ -9,6 +9,8 @@
 //! The models answer only what they can answer as Java would; anything else stays unhandled and
 //! reaches the embedder's policy with its signature.
 
+mod android;
+mod io;
 mod lang;
 mod util;
 
@@ -45,6 +47,7 @@ const HIERARCHY: &[(&str, &str, &[&str])] = &[
     ("java/lang/IllegalStateException", "java/lang/RuntimeException", &[]),
     ("java/lang/IllegalArgumentException", "java/lang/RuntimeException", &[]),
     ("java/lang/NumberFormatException", "java/lang/IllegalArgumentException", &[]),
+    ("java/util/regex/PatternSyntaxException", "java/lang/IllegalArgumentException", &[]),
     ("java/lang/NullPointerException", "java/lang/RuntimeException", &[]),
     ("java/lang/UnsupportedOperationException", "java/lang/RuntimeException", &[]),
     ("java/lang/ClassCastException", "java/lang/RuntimeException", &[]),
@@ -60,6 +63,11 @@ const HIERARCHY: &[(&str, &str, &[&str])] = &[
     ("java/lang/NoSuchFieldError", "java/lang/IncompatibleClassChangeError", &[]),
     ("java/io/IOException", "java/lang/Exception", &[]),
     ("java/io/UnsupportedEncodingException", "java/io/IOException", &[]),
+    ("java/io/OutputStream", "java/lang/Object", &["java/io/Closeable", "java/io/Flushable"]),
+    ("java/io/ByteArrayOutputStream", "java/io/OutputStream", &[]),
+    ("java/io/FilterOutputStream", "java/io/OutputStream", &[]),
+    ("java/util/zip/DeflaterOutputStream", "java/io/FilterOutputStream", &[]),
+    ("java/util/zip/GZIPOutputStream", "java/util/zip/DeflaterOutputStream", &[]),
     ("java/lang/Iterable", "java/lang/Object", &[]),
     ("java/util/Collection", "java/lang/Object", &["java/lang/Iterable"]),
     ("java/util/Set", "java/lang/Object", &["java/util/Collection"]),
@@ -83,6 +91,16 @@ const HIERARCHY: &[(&str, &str, &[&str])] = &[
     ("java/util/HashMap$Node", "java/lang/Object", &["java/util/Map$Entry"]),
     ("java/util/HashMap$HashIterator", "java/lang/Object", &["java/util/Iterator"]),
     ("java/nio/charset/Charset", "java/lang/Object", &["java/lang/Comparable"]),
+    ("java/util/UUID", "java/lang/Object", &["java/io/Serializable", "java/lang/Comparable"]),
+    ("android/content/Context", "java/lang/Object", &[]),
+    ("android/content/ContextWrapper", "android/content/Context", &[]),
+    ("android/app/Application", "android/content/ContextWrapper", &[]),
+    ("android/os/Build", "java/lang/Object", &[]),
+    ("android/os/Build$VERSION", "java/lang/Object", &[]),
+    ("android/os/Debug", "java/lang/Object", &[]),
+    ("android/provider/Settings", "java/lang/Object", &[]),
+    ("android/provider/Settings$Secure", "android/provider/Settings", &[]),
+    ("android/provider/Settings$System", "android/provider/Settings", &[]),
 ];
 
 /// The models, asked after the embedder's handler.
@@ -99,6 +117,13 @@ impl Jni for Builtins {
             if let Some(result) = util::instance(vm, call, this, &key)? {
                 return Ok(result);
             }
+            // android before lang: a UUID's toString must win over lang's Object.toString fallback.
+            if let Some(result) = android::instance(vm, call, this, &key)? {
+                return Ok(result);
+            }
+            if let Some(result) = io::instance(vm, call, this, &key)? {
+                return Ok(result);
+            }
             if let Some(result) = lang::instance(vm, call, this, &key)? {
                 return Ok(result);
             }
@@ -106,12 +131,14 @@ impl Jni for Builtins {
             return Ok(result);
         } else if let Some(result) = util::static_call(vm, call, &key)? {
             return Ok(result);
+        } else if let Some(result) = android::static_call(vm, call, &key)? {
+            return Ok(result);
         }
         Err(Fail::Unhandled)
     }
 
     fn get_field(&mut self, vm: &mut Vm, field: &javavm::FieldAccess) -> JResult<Value> {
-        lang::static_field(vm, field).ok_or(Fail::Unhandled)
+        lang::static_field(vm, field).or_else(|| android::static_field(vm, field)).ok_or(Fail::Unhandled)
     }
 }
 
