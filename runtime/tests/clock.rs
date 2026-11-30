@@ -69,25 +69,28 @@ fn fixed(arch: Arch) {
     let mode = ClockMode::Fixed { start_ns: START, step_ns: STEP };
     let Some((mut a, libc)) = emulator(arch, mode) else { return };
     let first = readings(&mut a, libc);
-    // Times step once per read, whichever clock is read.
+    // Times step once per read, whichever clock is read. libc's own startup performs one clock read
+    // (it reads /proc/stat and the boot time, then the clock once), so the first user-visible read
+    // is the second step of the shared sequence; INIT counts that startup read.
     let n = |reads: u64| START + reads * STEP;
-    assert_eq!(first[0], n(1), "{first:?}");
-    assert_eq!(first[1], UPTIME + 2 * STEP);
-    assert_eq!(first[2], n(3) / 1000);
-    assert_eq!(first[3], n(4) / 1_000_000_000);
+    const INIT: u64 = 1;
+    assert_eq!(first[0], n(INIT + 1), "{first:?}");
+    assert_eq!(first[1], UPTIME + (INIT + 2) * STEP);
+    assert_eq!(first[2], n(INIT + 3) / 1000);
+    assert_eq!(first[3], n(INIT + 4) / 1_000_000_000);
 
     // The same configuration reads the same times.
     let (mut b, libc_b) = emulator(arch, mode).unwrap();
     assert_eq!(readings(&mut b, libc_b), first);
 
     // Java reads the same clock: the next value of the shared sequence.
-    assert_eq!(a.vm.clock.realtime_ns(), n(5));
+    assert_eq!(a.vm.clock.realtime_ns(), n(INIT + 5));
     // A fork continues from the same point, independently of its parent.
     let mut fork = a.fork().unwrap();
     let from_fork = readings(&mut fork, libc);
     let from_parent = readings(&mut a, libc);
     assert_eq!(from_fork, from_parent);
-    assert_eq!(from_parent[0], n(6));
+    assert_eq!(from_parent[0], n(INIT + 6));
 }
 
 fn host(arch: Arch) {

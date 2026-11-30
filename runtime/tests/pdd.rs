@@ -54,9 +54,11 @@ fn device_info(method: &str) -> Option<String> {
 
 // The exact blobs the native returns for the fixed device (nexus5x Arm32), clock and seed above.
 // Identical on dynarmic and unicorn, so they double as a cross-backend parity check; regenerate
-// only when a deliberate change to the device models or profile is expected to move them.
-const INFO: &str = "2ae3Ank7wqAH/hJGom3tdSfTxjzVPzpgpvloZGgJG5eI3PP90jNSJjrSmDDwaKb3fb8q7ssYTwAU34Vrq/W1RgEEbgmEvP+0kqbnVf/i1RRQwhwpkakHzergoK8jEyotFQZB47xbK/KelAo4TZqbHmAPK59YsgWoyhwMI9Pp+CXNLRHvCKPQyCfmCU+5Apw/NHRQbk7E5YczWDHWfzObT0Wuzahgx8nBp9TSz1sxu64g7Det60ha87BdBvuqdd94J9taSb+dYkCZcV6E+9oPbH/WGt5UVcChDfNHJ6b8zP6HH8iHchJahavkGWHUAi0+64BSuy91NsNvFmdVdGylWibVNJSlIUFFa6AgRYKkZXm87wS7Re0em7ChwvQto1wAAmGPQ8h2d0hiDgmFT92tfgrPQ==";
-const INFO2: &str = "2afHAkM15P6rOkZcdqiktdhqcI91s6/6vZtmanMSvquBhbQmlxODsdDgMtNJGDyvfuoCdH/atOoBFmUn3rEN2T7m8VhEWhKjOX8J0kh0ucjFu+SFnx+SuGkp2xPqMqQompKjHoyc+3d9LUom56gWbUEsN76+Vfe0XdnbPFfsV1dJO7WkNSljGbyev5i7+a52OPor72J2W2hRK/tlpLo4LkFOXKJqgaHF2eC8fvMrKyW5BtuWxj+oiy6wDHAXpZVTZBG57IfAeIqfkxzovEFE2+x3Hj3hKUGZHjVf5jlKKiy5J3srT+P0QZeHYdD+BcuZHsvlwdX8/R9ng5oXuyXkGqzT2rf0V7sHmTIuuYDDEK2dgukhmlIrHziimM47JMMClh5BxXKdKwtmZZrZF5xQWALPA==";
+// only when a deliberate change to the device models or profile is expected to move them. Last moved
+// when libc's startup gained a /proc/stat read (kernel now seeds one before any profile), which
+// advances the shared fixed clock by one step, shifting the timestamp the blob embeds.
+const INFO: &str = "2ae3Ank7wqAH/hJGom3tdSfTxjzVPzpgpvloZGgJG5eI3PP90jNSJjrSmDDwaKb3fb8q7ssYTwAU34Vrq/W1RgEEbgmEvP+0kqbnVf/i1RRQwhwpkakHzergoK8jEyotFQZB47xbK/KelAo4TZqbHmAPK59YsgWoyhwMI9Pp+CXNLRHvCKPQyCfmCU+5Apw/NHRQbk7E5YczWDHWfzObT0Wuzahgx8nBp9TSz1sxu64g7Det60ha87BdBvuqdd94J9taSb+dYkCZcV6E+9oPbH/WGt5UVcChDfNHJ6b8zP6HH8iHchJahavkGWHUAi0+64BwXqCEPFYdIUQfA9NmTZz3PMHT77FbJJbM8LIRliMl5KtLZN7FjVQLJq27mScaoejBWjGyWZLfYytF10YEXCj4g==";
+const INFO2: &str = "2af3CQymJTeXsB0iKH4in+EFVA7bA+eFbXyeoZbgz2ucfOmr7ZkFfwoGFCzmsvHRm8hwZGIYTRDjcsLM2IgG5RFCHn2PPVzoX01VsizwEsaCLaKJg3T0Hz77ZAT9AnuNZm9LirIKcRjiIX+3/0QvOUv+QdVfdPgntJSm+0+1ogiyTRCnM3yLmxGW3ZMC4NfQCszrbXTPF9lMsBDh9wb1MAM4y/ziMPbRZ0k5mZOUDdoS7P1R0BBNq+E0TBcmqXWcbQ2ARQFWac4EQl7gr6V7HA8vZvyr+MPXToEB5EwfZMshIlNYMy2RUZ9YpiqKFLusf5mG+r8jobypmDJHMAVEm6zI/Qg10E7hr+Hmt2Z9JGklgDSdSklCkfNwUBqrV0V6iWeDUkVF/x/UPppUvvkNIuTtQ==";
 
 #[test]
 fn device_native_info_runs() {
