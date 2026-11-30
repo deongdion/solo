@@ -118,6 +118,14 @@ pub(crate) fn static_call(vm: &mut Vm, call: &Call, key: &str) -> JResult<Option
         ("android/app/ActivityThread", "currentApplication()Landroid/app/Application;") => {
             Some(plain(vm, "android/app/Application"))
         }
+        // The ActivityThread singleton, carrying the system Context in the private fields native
+        // framework code reaches by reflection to obtain a Context without an Activity
+        // (`mSystemContext` / `mInitialApplication`; STEALIEN AppSuit reads the former). A plain
+        // Application is a Context, so the field read's fallback and method dispatch on it work like
+        // currentApplication's. unidbg models the same accessor set.
+        ("android/app/ActivityThread", "currentActivityThread()Landroid/app/ActivityThread;") => {
+            Some(current_activity_thread(vm))
+        }
         ("android/provider/Settings$Secure", "getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;")
         | ("android/provider/Settings$System", "getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;") => {
             let name = text(vm, 1).unwrap_or_default();
@@ -151,6 +159,11 @@ pub(crate) fn instance(vm: &mut Vm, call: &Call, this: javavm::ObjectId, key: &s
         "getContentResolver()Landroid/content/ContentResolver;" => Some(plain(vm, "android/content/ContentResolver")),
         "getPackageManager()Landroid/content/pm/PackageManager;" => Some(plain(vm, "android/content/pm/PackageManager")),
         "getApplicationContext()Landroid/content/Context;" | "getBaseContext()Landroid/content/Context;" => Some(Value::Object(this)),
+        // ActivityThread's public context accessors, returning the Context it carries (set up by
+        // currentActivityThread); the same family as the mSystemContext field read.
+        "getSystemContext()Landroid/app/ContextImpl;" | "getApplication()Landroid/app/Application;" => {
+            Some(vm.heap.get(this).and_then(|o| o.fields.get("mSystemContext").copied()).unwrap_or_else(|| plain(vm, "android/app/Application")))
+        }
         "getContentResolver()Ljava/lang/Object;" => Some(plain(vm, "android/content/ContentResolver")),
         // Context's private-storage directories, built on the app data dir (`vm.app_data_dir`, the
         // same package `/proc/self/maps` names), so the path a library resolves here and then opens
@@ -224,6 +237,21 @@ fn external_dir(vm: &mut Vm, sub: &str) -> Value {
 fn plain(vm: &mut Vm, class: &str) -> Value {
     let id = vm.class(class);
     Value::Object(vm.new_object(id))
+}
+
+/// The ActivityThread singleton with the system Context stored in the private fields framework code
+/// reads by reflection. The field read falls back to an object's stored fields, so no field handler
+/// is needed.
+fn current_activity_thread(vm: &mut Vm) -> Value {
+    let thread_class = vm.class("android/app/ActivityThread");
+    let thread = vm.new_object(thread_class);
+    let context_class = vm.class("android/app/Application");
+    let context = vm.new_object(context_class);
+    if let Some(o) = vm.heap.get_mut(thread) {
+        o.fields.insert("mSystemContext".into(), Value::Object(context));
+        o.fields.insert("mInitialApplication".into(), Value::Object(context));
+    }
+    Value::Object(thread)
 }
 
 /// Settings.Secure value for a key: a stable per-run ANDROID_ID, empty otherwise.
