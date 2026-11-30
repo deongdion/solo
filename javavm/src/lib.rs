@@ -8,6 +8,7 @@
 
 pub mod args;
 pub mod arena;
+pub mod dex;
 pub mod heap;
 pub mod jni;
 pub mod mangle;

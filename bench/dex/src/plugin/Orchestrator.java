@@ -1,0 +1,22 @@
+package plugin;
+
+// A signing-plugin orchestrator of the kind F10 targets: the logic that decides which commands
+// reach the native dispatcher lives here in dex bytecode, not in the .so. The interpreter runs
+// this method; `doCommand` is a native bound in the library and called through the JNI layer.
+public class Orchestrator {
+    public static native int doCommand(int cmd, int arg);
+
+    // Pure bytecode: a loop, arithmetic and native calls whose results are combined.
+    public static int sign(int seed) {
+        int acc = 0;
+        for (int i = 0; i < 4; i++) {
+            int r = doCommand(i + 1, seed + i);
+            acc = acc * 31 + r;
+        }
+        return acc;
+    }
+
+    public static int add(int a, int b) {
+        return a + b;
+    }
+}
