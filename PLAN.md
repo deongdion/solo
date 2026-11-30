@@ -4,7 +4,7 @@ Rust reimplementation of the Android side of unidbg (github.com/zhkl0228/unidbg)
 
 ## Rules
 
-- Scope: features unidbg already has, improved. No features unidbg does not have.
+- Scope: features unidbg already has, improved. No features unidbg does not have, except where the user directs otherwise — so far the F10 dex loader/interpreter, and stubs for the NDK graphics/audio system libraries unidbg leaves unresolved.
 - iOS is out of scope.
 - No project name in code, crate names, identifiers or docs. No hyphens in file or folder names.
 - All code text in English. Library crates use `thiserror` only.
@@ -121,6 +121,7 @@ Done (tests in `runtime/tests/libc.rs`, both architectures, dynarmic):
 - Linker: ELF32/64 parse, placement from `MMAP_BASE`, REL/RELA/RELR, GNU and SysV hash lookup, DT_SYMBOLIC, BFS local group, init order (dependencies first, init_array read after relocation), missing libraries and unresolved symbols recorded instead of failing.
 - Kernel: syscall tables for arm64 and ARM EABI, rootfs VFS that cannot escape the root, overlay writes, `/proc/self/{maps,cmdline,status}`, file trace (F5), `*at` path resolver with AT_EMPTY_PATH (F12), unhandled syscall counts.
 - Runtime: unidbg memory layout, TLS slots and KernelArgumentBlock for `__libc_preinit`, host stubs (`svc #0x100+n`) for libdl, reporting stubs for unresolved symbols, crash report with module+offset (F4), end-of-run summary (F7) with the dlopen timeline (F8).
+- NDK system-library stubs (beyond unidbg, added on request): the graphics/audio NDK libraries unidbg leaves unresolved — EGL, GLES, OpenSLES, libandroid, libjnigraphics, libmediandk — are provided as benign stubs. A symbol nothing defines is classified by its standard-family prefix (`egl*`, `gl*`, `SL_IID_*`/`slCreateEngine`, `AndroidBitmap_*`, the `A*` NDK types such as `AAsset_*`/`ANativeWindow*`/`ASensor*`, `AMedia*`); a provided symbol binds to a stub that returns 0 (a benign GL/EGL/SL default) and the absent library and the symbol are no longer reported as gaps, while a genuinely-missing symbol still is. The linker's `unresolved` hook now says whether it provided a symbol so the report omits it. Measured with `runtime/examples/probe`: `libtmessages.29.so` (Telegram), which imports 48 such symbols from 5 of these libraries, now loads with zero missing libraries and zero unresolved symbols on arm64 and armv7 (before: 5 missing, 48 unresolved); classifier unit-tested in `runtime/src/host.rs`. This is a deliberate step past "only what unidbg has", taken at the user's explicit direction.
 - Host memory limit per address space (default 4 GiB): a guest that maps too much gets an error instead of exhausting the host.
 - Sdk23 bionic libc init runs; malloc, strlen, sprintf, puts, fflush and getpid return the expected values.
 

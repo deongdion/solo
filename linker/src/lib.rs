@@ -38,8 +38,19 @@ pub trait Hooks {
     /// Called for every definition found in `library`; returning an address replaces it.
     fn intercept(&mut self, cpu: &mut dyn Cpu, library: &str, symbol: &str) -> Option<u64>;
     /// Address to bind for a strong reference nothing defines: a stub that reports the call, or
-    /// zeroed storage of at least `size` bytes when the reference is to data.
-    fn unresolved(&mut self, cpu: &mut dyn Cpu, module: &str, symbol: &str, data: bool, size: u64) -> u64;
+    /// zeroed storage of at least `size` bytes when the reference is to data. The runtime may
+    /// instead report that it intentionally provides the symbol (a known system-library stub), so
+    /// the linker does not record it as unresolved.
+    fn unresolved(&mut self, cpu: &mut dyn Cpu, module: &str, symbol: &str, data: bool, size: u64) -> Unresolved;
+}
+
+/// What the runtime bound for a reference the linker could not resolve itself.
+pub struct Unresolved {
+    /// The address bound (a stub or zeroed storage).
+    pub address: u64,
+    /// Whether to record it as unresolved in the report. False when the runtime provides it on
+    /// purpose (a stubbed system library), so a provided symbol is not reported as a gap.
+    pub record: bool,
 }
 
 /// A loaded shared object.

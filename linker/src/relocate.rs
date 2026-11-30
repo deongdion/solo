@@ -163,10 +163,13 @@ impl Linker {
             return 0;
         }
         let text = String::from_utf8_lossy(&name).into_owned();
-        self.report.unresolved_symbols.push((module_name.to_string(), text.clone()));
         // STT_OBJECT and STT_TLS references are data; everything else may be called.
         let data = matches!(sym.kind(), 1 | 6);
-        hooks.unresolved(cpu, module_name, &text, data, sym.size)
+        let bound = hooks.unresolved(cpu, module_name, &text, data, sym.size);
+        if bound.record {
+            self.report.unresolved_symbols.push((module_name.to_string(), text));
+        }
+        bound.address
     }
 }
 

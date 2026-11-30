@@ -201,7 +201,9 @@ pub(crate) fn summary(emulator: &Emulator) -> Summary {
     unresolved.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.cmp(b)));
     Summary {
         unhandled_syscalls: emulator.kernel.unhandled.iter().map(|(n, u)| (n.clone(), u.count, u.first_pc)).collect(),
-        missing_libraries: report.missing_libraries.clone(),
+        // Drop the graphics/audio NDK libraries the runtime provides as stubs: their absence is not
+        // a gap, since their symbols bind to benign stubs.
+        missing_libraries: report.missing_libraries.iter().filter(|(_, wanted)| !crate::host::provided_library(wanted)).cloned().collect(),
         unresolved_symbols: unresolved,
         linker_warnings: report.warnings.clone(),
         dlopen: emulator.host.dlopen_events.clone(),
