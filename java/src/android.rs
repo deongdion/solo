@@ -5,8 +5,6 @@
 //! native code reads through libc. Methods are matched by name and descriptor (each framework
 //! method name is unique to its family), not by the receiver's concrete class.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use javavm::{Array, Call, FieldAccess, JResult, Value, Vm};
 
 use crate::lang::new_string;
@@ -190,12 +188,11 @@ fn secure_setting(vm: &mut Vm, name: &str) -> Value {
     Value::Null
 }
 
-static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 /// A fresh random-looking (version-4) UUID object. Not a CSPRNG: identity SDKs only need a
-/// well-formed, distinct value per call.
+/// well-formed, distinct value per call. The counter is per-Vm (`Vm::next_uuid_tick`), so a given
+/// device reproduces the same sequence regardless of other emulators or test ordering.
 fn new_uuid(vm: &mut Vm) -> javavm::ObjectId {
-    let n = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let n = vm.next_uuid_tick();
     let hi = u128::from(splitmix(n)) << 64;
     let lo = u128::from(splitmix(n.wrapping_mul(0x9e3779b97f4a7c15)));
     let mut bits = hi | lo;
@@ -247,6 +244,21 @@ mod tests {
         let other = new_uuid(&mut vm);
         let Some(&Uuid(b2)) = vm.host_data::<Uuid>(other) else { panic!() };
         assert_ne!(bits, b2);
+    }
+
+    #[test]
+    fn uuid_sequence_is_per_vm_not_a_process_global() {
+        // Two freshly created devices reproduce the same sequence: the counter lives on the Vm, so
+        // one emulator (or a parallel test) never shifts another's values. A process-global counter
+        // would make the second Vm's first UUID differ from the first Vm's.
+        let first_uuid = || {
+            let mut vm = Vm::new(0x1_0000_0000, 0x2_0000_0000);
+            crate::install(&mut vm);
+            let id = new_uuid(&mut vm);
+            let Some(&Uuid(bits)) = vm.host_data::<Uuid>(id) else { panic!() };
+            bits
+        };
+        assert_eq!(first_uuid(), first_uuid());
     }
 
     #[test]

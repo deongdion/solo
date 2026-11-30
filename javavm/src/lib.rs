@@ -240,6 +240,10 @@ pub struct Vm {
     /// Android system properties (`ro.*`, ...) from the installed device profile, so the Android
     /// framework models (`Build`, `Settings`) answer from the same device the native code sees.
     pub device_properties: HashMap<String, String>,
+    /// Monotonic counter behind `UUID.randomUUID` and other per-call identity values, so a given
+    /// device produces a reproducible sequence. Per-Vm (not a process global) so parallel
+    /// emulators and test ordering never contaminate each other; a fork continues the stream.
+    uuid_tick: u64,
 }
 
 impl Vm {
@@ -278,7 +282,14 @@ impl Vm {
             clock: self.clock.clone(),
             system_properties: self.system_properties.clone(),
             device_properties: self.device_properties.clone(),
+            uuid_tick: self.uuid_tick,
         })
+    }
+
+    /// The next value in the per-Vm identity stream (see `uuid_tick`), starting at 1.
+    pub fn next_uuid_tick(&mut self) -> u64 {
+        self.uuid_tick += 1;
+        self.uuid_tick
     }
 
     /// JNI buffers are placed in `[low, high)` of the guest address space.
@@ -309,6 +320,7 @@ impl Vm {
             clock: device::Clock::default(),
             system_properties: HashMap::new(),
             device_properties: HashMap::new(),
+            uuid_tick: 0,
         };
         // java/lang/Class must exist before any Class object can be made.
         let class_class = ClassId(0);

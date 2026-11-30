@@ -11,7 +11,7 @@ mod common;
 use std::path::PathBuf;
 
 use backend::Arch;
-use runtime::{Emulator, Options, Profile, Value};
+use runtime::{ClockMode, Emulator, Options, Profile, Value};
 
 fn resources() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../bench/work/unidbg/unidbg-android/src")
@@ -30,6 +30,10 @@ fn device_info(method: &str) -> Option<String> {
     options.library_dirs = vec![sdk, file.parent().unwrap().to_path_buf()];
     options.kernel.echo_output = false;
     options.budget = 2_000_000_000;
+    // Fixed clock and seed (F19) plus the per-Vm UUID counter make the device blob reproducible,
+    // so the test can pin the exact bytes instead of only asserting non-empty.
+    options.kernel.clock = ClockMode::Fixed { start_ns: 1_700_000_000_000_000_000, step_ns: 1_000_000 };
+    options.kernel.random_seed = Some(0x5eed_1234_5678_9abc);
     let mut emu = Emulator::new(options).expect("emulator");
     let libc = emu.load("libc.so").expect("libc");
     emu.install_device_profile(libc, Profile::nexus5x(device::profile::Arch::Arm32)).expect("device profile");
@@ -48,14 +52,20 @@ fn device_info(method: &str) -> Option<String> {
     Some(s)
 }
 
+// The exact blobs the native returns for the fixed device (nexus5x Arm32), clock and seed above.
+// Identical on dynarmic and unicorn, so they double as a cross-backend parity check; regenerate
+// only when a deliberate change to the device models or profile is expected to move them.
+const INFO: &str = "2ae3Ank7wqAH/hJGom3tdSfTxjzVPzpgpvloZGgJG5eI3PP90jNSJjrSmDDwaKb3fb8q7ssYTwAU34Vrq/W1RgEEbgmEvP+0kqbnVf/i1RRQwhwpkakHzergoK8jEyotFQZB47xbK/KelAo4TZqbHmAPK59YsgWoyhwMI9Pp+CXNLRHvCKPQyCfmCU+5Apw/NHRQbk7E5YczWDHWfzObT0Wuzahgx8nBp9TSz1sxu64g7Det60ha87BdBvuqdd94J9taSb+dYkCZcV6E+9oPbH/WGt5UVcChDfNHJ6b8zP6HH8iHchJahavkGWHUAi0+64BSuy91NsNvFmdVdGylWibVNJSlIUFFa6AgRYKkZXm87wS7Re0em7ChwvQto1wAAmGPQ8h2d0hiDgmFT92tfgrPQ==";
+const INFO2: &str = "2afHAkM15P6rOkZcdqiktdhqcI91s6/6vZtmanMSvquBhbQmlxODsdDgMtNJGDyvfuoCdH/atOoBFmUn3rEN2T7m8VhEWhKjOX8J0kh0ucjFu+SFnx+SuGkp2xPqMqQompKjHoyc+3d9LUom56gWbUEsN76+Vfe0XdnbPFfsV1dJO7WkNSljGbyev5i7+a52OPor72J2W2hRK/tlpLo4LkFOXKJqgaHF2eC8fvMrKyW5BtuWxj+oiy6wDHAXpZVTZBG57IfAeIqfkxzovEFE2+x3Hj3hKUGZHjVf5jlKKiy5J3srT+P0QZeHYdD+BcuZHsvlwdX8/R9ng5oXuyXkGqzT2rf0V7sHmTIuuYDDEK2dgukhmlIrHziimM47JMMClh5BxXKdKwtmZZrZF5xQWALPA==";
+
 #[test]
 fn device_native_info_runs() {
     let Some(s) = device_info("info") else { return };
-    assert!(!s.is_empty(), "device info is empty");
+    assert_eq!(s, INFO);
 }
 
 #[test]
 fn device_native_info2_runs() {
     let Some(s) = device_info("info2") else { return };
-    assert!(!s.is_empty(), "device info2 is empty");
+    assert_eq!(s, INFO2);
 }
