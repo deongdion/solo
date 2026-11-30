@@ -20,6 +20,16 @@ public class Orchestrator {
         return a + b;
     }
 
+    // A 64-bit rolling hash over the native results: exercises long registers, long arithmetic,
+    // int-to-long widening of the native's int result, and a wide return.
+    public static long digest(byte[] data) {
+        long h = 1125899906842597L;
+        for (int i = 0; i < data.length; i++) {
+            h = h * 31 + doCommand(data[i] & 0xff, i);
+        }
+        return h;
+    }
+
     // A realistic plugin shape: takes a byte[] and returns a byte[], each byte passed through the
     // native dispatcher. Exercises object registers, array ops and object return/arguments.
     public static byte[] transform(byte[] data) {

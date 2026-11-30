@@ -60,6 +60,22 @@ fn run(arch: Arch) {
         .expect("object");
     let bytes = emu.vm.bytes(out).unwrap();
     assert_eq!(bytes, vec![1000u32 as u8, 2001u32 as u8, 3002u32 as u8]);
+
+    // digest(byte[]): a 64-bit rolling hash folding the native results; exercises long registers,
+    // long arithmetic and int-to-long widening, returned as a Value::Long.
+    let data = emu.vm.new_bytes(&[1, 2, 3]);
+    emu.vm.pin(data);
+    let expected = {
+        let mut h: i64 = 1125899906842597;
+        for i in 0..3i32 {
+            h = h.wrapping_mul(31).wrapping_add(((i + 1) * 1000 + i) as i64);
+        }
+        h
+    };
+    let digest = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "digest", &[Value::Object(data)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(digest.unwrap().as_i64(), expected);
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

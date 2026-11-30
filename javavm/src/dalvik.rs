@@ -36,25 +36,40 @@ pub enum DalvikError {
 
 type Result<T> = std::result::Result<T, DalvikError>;
 
-/// A Dalvik register value: a 32-bit primitive, or an object reference (possibly null).
+/// A Dalvik register value: a 32-bit primitive, a 64-bit (wide) primitive held in a register pair,
+/// or an object reference (possibly null).
 #[derive(Debug, Clone, Copy)]
 pub enum Slot {
     Int(i32),
+    Wide(i64),
     Obj(Option<ObjectId>),
 }
 
 impl Slot {
+    fn kind(self) -> &'static str {
+        match self {
+            Slot::Int(_) => "int",
+            Slot::Wide(_) => "wide",
+            Slot::Obj(_) => "object",
+        }
+    }
     fn int(self, reg: u32) -> Result<i32> {
         match self {
             Slot::Int(i) => Ok(i),
-            Slot::Obj(_) => Err(DalvikError::Type { reg, want: "int", held: "object" }),
+            other => Err(DalvikError::Type { reg, want: "int", held: other.kind() }),
+        }
+    }
+    fn wide(self, reg: u32) -> Result<i64> {
+        match self {
+            Slot::Wide(w) => Ok(w),
+            other => Err(DalvikError::Type { reg, want: "wide", held: other.kind() }),
         }
     }
     fn obj(self, reg: u32) -> Result<Option<ObjectId>> {
         match self {
             Slot::Obj(o) => Ok(o),
             Slot::Int(0) => Ok(None), // a zero register is a null reference
-            Slot::Int(_) => Err(DalvikError::Type { reg, want: "object", held: "int" }),
+            other => Err(DalvikError::Type { reg, want: "object", held: other.kind() }),
         }
     }
 }
@@ -118,6 +133,13 @@ impl<'a> Interpreter<'a> {
             Ok(())
         };
         let geti = |regs: &Vec<Slot>, r: u32| -> Result<i32> { get(regs, r)?.int(r) };
+        let getw = |regs: &Vec<Slot>, r: u32| -> Result<i64> { get(regs, r)?.wide(r) };
+        // A wide value occupies the register pair (r, r+1); write both so a later read of either
+        // sees the value and a stray non-wide read of the high half is caught.
+        let setw = |regs: &mut Vec<Slot>, r: u32, v: i64| -> Result<()> {
+            set(regs, r, Slot::Wide(v))?;
+            set(regs, r + 1, Slot::Wide(v))
+        };
 
         loop {
             if self.budget == 0 {
@@ -142,14 +164,33 @@ impl<'a> Interpreter<'a> {
                     set(&mut regs, aa, v)?;
                     pc += 2;
                 }
+                0x05 => {
+                    // move-wide/from16 vAA, vBBBB
+                    let v = getw(&regs, insns[pc + 1] as u32)?;
+                    setw(&mut regs, aa, v)?;
+                    pc += 2;
+                }
+                0x06 => {
+                    // move-wide vA, vB
+                    let v = getw(&regs, b_nib)?;
+                    setw(&mut regs, a_nib, v)?;
+                    pc += 1;
+                }
                 0x0a | 0x0c => {
                     // move-result / move-result-object vAA
                     let v = result.ok_or(DalvikError::NoResult)?;
                     set(&mut regs, aa, v)?;
                     pc += 1;
                 }
+                0x0b => {
+                    // move-result-wide vAA
+                    let v = result.ok_or(DalvikError::NoResult)?.wide(aa)?;
+                    setw(&mut regs, aa, v)?;
+                    pc += 1;
+                }
                 0x0e => return Ok(None),             // return-void
                 0x0f | 0x11 => return Ok(Some(get(&regs, aa)?)), // return / return-object vAA
+                0x10 => return Ok(Some(Slot::Wide(getw(&regs, aa)?))), // return-wide vAA
                 0x12 => {
                     set(&mut regs, a_nib, Slot::Int(sign_extend(b_nib, 4)))?;
                     pc += 1;
@@ -165,6 +206,31 @@ impl<'a> Interpreter<'a> {
                 }
                 0x15 => {
                     set(&mut regs, aa, Slot::Int(((insns[pc + 1] as u32) << 16) as i32))?;
+                    pc += 2;
+                }
+                0x16 => {
+                    // const-wide/16 vAA, #+BBBB (sign-extended)
+                    setw(&mut regs, aa, insns[pc + 1] as i16 as i64)?;
+                    pc += 2;
+                }
+                0x17 => {
+                    // const-wide/32 vAA, #+BBBBBBBB (sign-extended)
+                    let v = ((insns[pc + 2] as u32) << 16) | insns[pc + 1] as u32;
+                    setw(&mut regs, aa, v as i32 as i64)?;
+                    pc += 3;
+                }
+                0x18 => {
+                    // const-wide vAA, #+BBBBBBBBBBBBBBBB (full 64-bit)
+                    let mut v: u64 = 0;
+                    for k in 0..4 {
+                        v |= (insns[pc + 1 + k] as u64) << (16 * k);
+                    }
+                    setw(&mut regs, aa, v as i64)?;
+                    pc += 5;
+                }
+                0x19 => {
+                    // const-wide/high16 vAA, #+BBBB000000000000
+                    setw(&mut regs, aa, (insns[pc + 1] as u64).wrapping_shl(48) as i64)?;
                     pc += 2;
                 }
                 0x1a => {
@@ -243,6 +309,40 @@ impl<'a> Interpreter<'a> {
                     let args: Vec<Slot> = arg_regs.iter().take(count as usize).map(|&r| get(&regs, r)).collect::<Result<_>>()?;
                     result = self.invoke(method, &args)?;
                     pc += 3;
+                }
+                0x31 => {
+                    // cmp-long vAA, vBB, vCC: -1/0/1
+                    let a = getw(&regs, (insns[pc + 1] & 0xff) as u32)?;
+                    let b = getw(&regs, (insns[pc + 1] >> 8) as u32)?;
+                    set(&mut regs, aa, Slot::Int(a.cmp(&b) as i32))?;
+                    pc += 2;
+                }
+                0x81 => {
+                    // int-to-long vA, vB
+                    let v = geti(&regs, b_nib)?;
+                    setw(&mut regs, a_nib, v as i64)?;
+                    pc += 1;
+                }
+                0x84 => {
+                    // long-to-int vA, vB
+                    let v = getw(&regs, b_nib)?;
+                    set(&mut regs, a_nib, Slot::Int(v as i32))?;
+                    pc += 1;
+                }
+                // long binop vAA, vBB, vCC (23x): add,sub,mul,div,rem,and,or,xor,shl,shr,ushr
+                0x9b..=0xa5 => {
+                    let b = getw(&regs, (insns[pc + 1] & 0xff) as u32)?;
+                    let c_reg = (insns[pc + 1] >> 8) as u32;
+                    let v = long_binop(op - 0x9b, b, get(&regs, c_reg)?, c_reg, pc)?;
+                    setw(&mut regs, aa, v)?;
+                    pc += 2;
+                }
+                // long binop/2addr vA, vB (12x)
+                0xbb..=0xc5 => {
+                    let a = getw(&regs, a_nib)?;
+                    let v = long_binop(op - 0xbb, a, get(&regs, b_nib)?, b_nib, pc)?;
+                    setw(&mut regs, a_nib, v)?;
+                    pc += 1;
                 }
                 // int-to-byte/char/short vA, vB
                 0x8d..=0x8f => {
@@ -355,6 +455,36 @@ fn int_binop(kind: u8, a: i32, b: i32, pc: usize) -> Result<i32> {
     })
 }
 
+/// The long binops (add,sub,mul,div,rem,and,or,xor,shl,shr,ushr). Shifts take the amount from an
+/// int operand (low 6 bits); the rest take a wide operand.
+fn long_binop(kind: u8, a: i64, c: Slot, c_reg: u32, pc: usize) -> Result<i64> {
+    Ok(match kind {
+        0 => a.wrapping_add(c.wide(c_reg)?),
+        1 => a.wrapping_sub(c.wide(c_reg)?),
+        2 => a.wrapping_mul(c.wide(c_reg)?),
+        3 => {
+            let b = c.wide(c_reg)?;
+            if b == 0 {
+                return Err(DalvikError::DivByZero(pc));
+            }
+            a.wrapping_div(b)
+        }
+        4 => {
+            let b = c.wide(c_reg)?;
+            if b == 0 {
+                return Err(DalvikError::DivByZero(pc));
+            }
+            a.wrapping_rem(b)
+        }
+        5 => a & c.wide(c_reg)?,
+        6 => a | c.wide(c_reg)?,
+        7 => a ^ c.wide(c_reg)?,
+        8 => a.wrapping_shl(c.int(c_reg)? as u32 & 63),
+        9 => a.wrapping_shr(c.int(c_reg)? as u32 & 63),
+        _ => ((a as u64) >> (c.int(c_reg)? as u32 & 63)) as i64,
+    })
+}
+
 fn int_lit(kind: u8, v: i32, lit: i32, pc: usize) -> Result<i32> {
     match kind {
         1 => Ok(lit.wrapping_sub(v)), // rsub-int
@@ -448,6 +578,30 @@ mod tests {
         let r = interp.call_static("Lplugin/Orchestrator;", "sign", &[Slot::Int(5)]).unwrap();
         assert!(matches!(r, Some(Slot::Int(v)) if v == expected));
         assert_eq!(expected, 31964946);
+    }
+
+    #[test]
+    fn runs_long_arithmetic() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let input = {
+            let mut rt = runtime();
+            let id = rt.vm.new_bytes(&[1, 2, 3]);
+            rt.vm.pin(id);
+            (rt, id)
+        };
+        let (mut rt, data) = input;
+        let expected = {
+            let mut h: i64 = 1125899906842597;
+            for i in 0..3i32 {
+                h = h.wrapping_mul(31).wrapping_add(((i + 1) * 1000 + i) as i64);
+            }
+            h
+        };
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        let r = interp.call_static("Lplugin/Orchestrator;", "digest", &[Slot::Obj(Some(data))]).unwrap();
+        assert!(matches!(r, Some(Slot::Wide(v)) if v == expected), "got {r:?}, expected {expected}");
     }
 
     #[test]

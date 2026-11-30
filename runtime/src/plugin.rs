@@ -66,17 +66,19 @@ impl Runtime for EmuRuntime<'_> {
 fn slot_to_value(s: &Slot) -> Value {
     match *s {
         Slot::Int(i) => Value::Int(i),
+        Slot::Wide(w) => Value::Long(w),
         Slot::Obj(o) => Value::from_object(o),
     }
 }
 
 fn value_to_slot(v: Value) -> Slot {
-    match v.object() {
-        Some(id) => Slot::Obj(Some(id)),
-        None => match v {
-            Value::Object(_) => Slot::Obj(None),
-            _ => Slot::Int(v.as_i32()),
+    match v {
+        Value::Long(w) => Slot::Wide(w),
+        Value::Object(_) => match v.object() {
+            Some(id) => Slot::Obj(Some(id)),
+            None => Slot::Obj(None),
         },
+        _ => Slot::Int(v.as_i32()),
     }
 }
 
