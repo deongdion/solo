@@ -58,5 +58,26 @@ fn main() {
         Err(e) => println!("load/init stopped: {e}"),
     }
 
+    // Execution-level probe: drive a known exported static native so the real logic runs (where
+    // syscall/JNI gaps surface that a bare load does not). libttEncrypt's ttEncrypt(byte[], int)
+    // is the classic byte[] -> byte[] case that needs no Context.
+    if name == "libttEncrypt.so" {
+        use runtime::Value;
+        let input = b"the quick brown fox jumps over the lazy dog";
+        let data = emu.vm.new_bytes(input);
+        emu.vm.pin(data);
+        let class = "com/bytedance/frameworks/core/encrypt/TTEncryptUtils";
+        match emu.call_static(class, "ttEncrypt", "([BI)[B", &[Value::Object(data), Value::Int(input.len() as i32)]) {
+            Ok(v) => {
+                let out = v.object().and_then(|id| emu.vm.bytes(id).map(|b| b.to_vec()));
+                match out {
+                    Some(b) => println!("ttEncrypt -> {} bytes: {}", b.len(), b.iter().take(24).map(|x| format!("{x:02x}")).collect::<String>()),
+                    None => println!("ttEncrypt returned a non-array value: {v:?}"),
+                }
+            }
+            Err(e) => println!("ttEncrypt stopped: {e}\n{}", emu.summary()),
+        }
+    }
+
     print!("{}", emu.summary());
 }
