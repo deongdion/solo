@@ -62,6 +62,46 @@ fn run(arch: Arch) {
     assert_eq!(bytes, vec![1000u32 as u8, 2001u32 as u8, 3002u32 as u8]);
 }
 
+/// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a
+/// plugin that decrypted it would leave it), and is parsed straight from there.
+fn from_memory(arch: Arch) {
+    let dir = if arch == Arch::Arm64 { "arm64" } else { "arm32" };
+    let lib = root().join("bench/dex").join(dir).join("libplugin.so");
+    let sdk = root().join("bench/work/unidbg/unidbg-android/src/main/resources/android").join("sdk23").join(if arch == Arch::Arm64 { "lib64" } else { "lib" });
+    if !lib.is_file() || !sdk.is_dir() {
+        eprintln!("fixtures or sdk23 not present; skipped");
+        return;
+    }
+    let mut options = Options::new(arch);
+    options.backend = common::backend();
+    options.kernel.echo_output = false;
+    options.budget = 200_000_000;
+    options.library_dirs = vec![sdk];
+    let mut emu = Emulator::new(options).unwrap();
+    let libc = emu.load("libc.so").unwrap();
+    emu.load(lib.to_str().unwrap()).unwrap();
+
+    // Place the dex bytes in guest memory via the guest's own malloc, then parse from there.
+    let dex_bytes = std::fs::read(root().join("bench/dex/plugin.dex")).unwrap();
+    let malloc = emu.symbol(libc, "malloc").unwrap();
+    let buf = emu.call(malloc, &[dex_bytes.len() as u64]).unwrap();
+    emu.cpu.memory_mut().write(buf, &dex_bytes).unwrap();
+
+    let dex = emu.load_dex(buf, dex_bytes.len()).expect("parse dex from guest memory");
+    let r = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "sign", &[Value::Int(5)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(r.unwrap().as_i32(), 31964946);
+}
+
+#[test]
+fn plugin_from_memory_arm64() {
+    from_memory(Arch::Arm64);
+}
+
+#[test]
+fn plugin_from_memory_arm32() {
+    from_memory(Arch::Arm32);
+}
+
 #[test]
 fn plugin_arm64() {
     run(Arch::Arm64);

@@ -81,6 +81,15 @@ fn value_to_slot(v: Value) -> Slot {
 }
 
 impl Emulator {
+    /// Parses a dex straight from guest memory — the F10 scenario, where a plugin decrypts its dex
+    /// into a buffer at run time (an `InMemoryDexClassLoader`). `addr`/`len` is that buffer in the
+    /// guest address space; the bytes are read out and parsed. The returned `Dex` is independent of
+    /// the buffer, so the guest may free or overwrite it afterwards.
+    pub fn load_dex(&mut self, addr: u64, len: usize) -> Result<Dex, Error> {
+        let bytes = self.cpu.memory().read_vec(addr, len).map_err(|e| Error::Plugin(format!("reading dex at {addr:#x}: {e}")))?;
+        Dex::parse(&bytes).map_err(|e| Error::Plugin(e.to_string()))
+    }
+
     /// Runs a static method of a dex loaded into memory, interpreting its bytecode and calling the
     /// natives it invokes in the already-loaded library (F10). Arguments and the result are
     /// `Value`s (integers and object references such as `byte[]`); a void method returns `None`.
