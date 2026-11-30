@@ -19,4 +19,14 @@ public class Orchestrator {
     public static int add(int a, int b) {
         return a + b;
     }
+
+    // A realistic plugin shape: takes a byte[] and returns a byte[], each byte passed through the
+    // native dispatcher. Exercises object registers, array ops and object return/arguments.
+    public static byte[] transform(byte[] data) {
+        byte[] out = new byte[data.length];
+        for (int i = 0; i < data.length; i++) {
+            out[i] = (byte) doCommand(data[i] & 0xff, i);
+        }
+        return out;
+    }
 }

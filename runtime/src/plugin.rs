@@ -1,58 +1,116 @@
 //! Running a plugin dex against the emulator (F10): the glue that lets the Dalvik interpreter
 //! (`javavm::dalvik`) call the natives bound in a loaded library through the same JNI layer the
-//! host uses. A signing plugin's orchestration lives in a dex decrypted into memory at run time;
-//! with this, that dex drives `doCommandNative` directly, with no hand-written reconstruction of
-//! which commands it would have issued.
+//! host uses, and back its arrays and strings with the VM heap. A signing plugin's orchestration
+//! lives in a dex decrypted into memory at run time; with this, that dex drives `doCommandNative`
+//! directly, with no hand-written reconstruction of which commands it would have issued.
 
-use javavm::dalvik::{Interpreter, Invoker};
-use javavm::dex::{Dex, Proto};
+use javavm::dalvik::{Interpreter, Runtime, Slot};
+use javavm::dex::Dex;
 
-use crate::{Emulator, Error, Value};
+use crate::{Emulator, Error, ObjectId, Value};
 
-/// Bridges the interpreter's out-calls to the emulator: a native method the dex declares is
-/// resolved in the loaded library (a `RegisterNatives` binding or an exported `Java_` symbol) and
-/// run through `call_static`, exactly as a host-made JNI call would be.
-struct EmuInvoker<'a> {
+/// Bridges the interpreter's effects to the emulator: a native is resolved in the loaded library
+/// and run through `call_static`, and arrays and strings live in the VM heap. Objects the
+/// interpreter creates are pinned for the run, so a native call that triggers a GC does not
+/// collect an array the bytecode still holds in a register (the interpreter's registers are roots
+/// the VM does not otherwise know about).
+struct EmuRuntime<'a> {
     emu: &'a mut Emulator,
-    dex: &'a Dex,
+    pinned: &'a mut Vec<ObjectId>,
 }
 
-impl Invoker for EmuInvoker<'_> {
-    fn invoke(&mut self, class: &str, name: &str, proto: &Proto, args: &[i32]) -> Result<Option<i32>, String> {
-        let descriptor = method_descriptor(self.dex, proto).map_err(|e| e.to_string())?;
-        // "Lplugin/Orchestrator;" -> "plugin/Orchestrator"
+impl EmuRuntime<'_> {
+    fn pin(&mut self, id: ObjectId) -> ObjectId {
+        self.emu.vm.pin(id);
+        self.pinned.push(id);
+        id
+    }
+}
+
+impl Runtime for EmuRuntime<'_> {
+    fn invoke(&mut self, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> Result<Option<Slot>, String> {
         let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
-        let values: Vec<Value> = args.iter().map(|&a| Value::Int(a)).collect();
-        match self.emu.call_static(internal, name, &descriptor, &values) {
+        let values: Vec<Value> = args.iter().map(slot_to_value).collect();
+        match self.emu.call_static(internal, name, descriptor, &values) {
             Ok(Value::Void) => Ok(None),
-            Ok(v) => Ok(Some(v.as_i32())),
+            Ok(v) => Ok(Some(value_to_slot(v))),
             Err(e) => Err(e.to_string()),
         }
     }
+    fn new_byte_array(&mut self, len: i32) -> Result<ObjectId, String> {
+        let id = self.emu.vm.new_bytes(&vec![0u8; len.max(0) as usize]);
+        Ok(self.pin(id))
+    }
+    fn array_length(&mut self, array: ObjectId) -> Result<i32, String> {
+        self.emu.vm.array(array).map(|a| a.len() as i32).ok_or_else(|| "not an array".into())
+    }
+    fn aget_byte(&mut self, array: ObjectId, index: i32) -> Result<i32, String> {
+        let bytes = self.emu.vm.bytes(array).ok_or("not a byte[]")?;
+        bytes.get(index as usize).map(|&b| b as i8 as i32).ok_or_else(|| format!("index {index} out of bounds"))
+    }
+    fn aput_byte(&mut self, array: ObjectId, index: i32, value: i32) -> Result<(), String> {
+        match self.emu.vm.array_mut(array) {
+            Some(javavm::heap::Array::Byte(v)) => {
+                *v.get_mut(index as usize).ok_or_else(|| format!("index {index} out of bounds"))? = value as i8;
+                Ok(())
+            }
+            _ => Err("not a byte[]".into()),
+        }
+    }
+    fn new_string(&mut self, text: &str) -> Result<ObjectId, String> {
+        let id = self.emu.vm.new_string(text);
+        Ok(self.pin(id))
+    }
 }
 
-/// The JVM method descriptor for a dex prototype, e.g. `(II)I`, built from the dex's type pool.
-fn method_descriptor(dex: &Dex, proto: &Proto) -> Result<String, javavm::dex::DexError> {
-    let mut s = String::from("(");
-    for &p in &proto.params {
-        s.push_str(dex.type_name(p)?);
+fn slot_to_value(s: &Slot) -> Value {
+    match *s {
+        Slot::Int(i) => Value::Int(i),
+        Slot::Obj(o) => Value::from_object(o),
     }
-    s.push(')');
-    s.push_str(dex.type_name(proto.return_type)?);
-    Ok(s)
+}
+
+fn value_to_slot(v: Value) -> Slot {
+    match v.object() {
+        Some(id) => Slot::Obj(Some(id)),
+        None => match v {
+            Value::Object(_) => Slot::Obj(None),
+            _ => Slot::Int(v.as_i32()),
+        },
+    }
 }
 
 impl Emulator {
     /// Runs a static method of a dex loaded into memory, interpreting its bytecode and calling the
-    /// natives it invokes in the already-loaded library (F10). Integer arguments and result only
-    /// (the plugin orchestration this targets is integer-valued); a void method returns `None`.
+    /// natives it invokes in the already-loaded library (F10). Arguments and the result are
+    /// `Value`s (integers and object references such as `byte[]`); a void method returns `None`.
     ///
-    /// `class` is the dex class descriptor (`Lplugin/Orchestrator;`). The library that implements
-    /// the dex's native methods must already be loaded (and its `JNI_OnLoad` run if it binds
-    /// through `RegisterNatives`).
-    pub fn run_dex_static(&mut self, dex: &Dex, class: &str, name: &str, args: &[i32]) -> Result<Option<i32>, Error> {
-        let mut invoker = EmuInvoker { emu: self, dex };
-        let mut interp = Interpreter::new(dex, &mut invoker);
-        interp.call_static(class, name, args).map_err(|e| Error::Plugin(e.to_string()))
+    /// `class` is the dex class descriptor (`Lplugin/Orchestrator;`). The library implementing the
+    /// dex's native methods must already be loaded (and its `JNI_OnLoad` run if it binds through
+    /// `RegisterNatives`). Object arguments and any objects the bytecode creates are pinned for the
+    /// duration, so a native call that collects the heap cannot free them mid-run.
+    pub fn run_dex_static(&mut self, dex: &Dex, class: &str, name: &str, args: &[Value]) -> Result<Option<Value>, Error> {
+        let mut pinned: Vec<ObjectId> = Vec::new();
+        let slots: Vec<Slot> = args
+            .iter()
+            .map(|v| match v.object() {
+                Some(id) => {
+                    self.vm.pin(id);
+                    pinned.push(id);
+                    Slot::Obj(Some(id))
+                }
+                None => Slot::Int(v.as_i32()),
+            })
+            .collect();
+        let result = {
+            let mut rt = EmuRuntime { emu: self, pinned: &mut pinned };
+            let mut interp = Interpreter::new(dex, &mut rt);
+            interp.call_static(class, name, &slots)
+        };
+        for id in &pinned {
+            self.vm.unpin(*id);
+        }
+        let slot = result.map_err(|e| Error::Plugin(e.to_string()))?;
+        Ok(slot.map(|s| slot_to_value(&s)))
     }
 }

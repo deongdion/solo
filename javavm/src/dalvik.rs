@@ -1,15 +1,18 @@
 //! A Dalvik bytecode interpreter (F10): runs a dex method's code item, calling other dex methods
-//! recursively and routing native (or otherwise undefined) methods out through an `Invoker` — in
-//! the emulator that invoker resolves the native in the loaded library and calls it through the
-//! JNI layer, so a plugin dex drives `doCommandNative` with no hand-written orchestration.
+//! recursively and routing everything with a side effect — native calls and all heap access — out
+//! through a `Runtime`. In the emulator that runtime resolves the native in the loaded library and
+//! calls it through the JNI layer, and backs arrays and strings with the VM heap, so a plugin dex
+//! drives `doCommandNative` with no hand-written orchestration.
 //!
-//! Scope of this interpreter: 32-bit integer registers and the opcodes a signing orchestrator
-//! uses — const, move, the int arithmetic families (binop, /2addr, /lit8, /lit16), the if/goto
-//! branches, invoke-static/direct, move-result and return. Wide (64-bit) and object values and
-//! the field/array/new-instance opcodes are not yet handled; an unsupported opcode stops with a
-//! clear error naming it, rather than silently misbehaving.
+//! Register values are a 32-bit int or an object reference (`Slot`). Supported opcodes: const
+//! (4/16/32/high16), move(/from16)/move-result(-object), the int arithmetic families (binop 23x,
+//! /2addr, /lit8, /lit16 incl. rsub), the int-to-byte/char/short conversions, if-test/if-testz/
+//! goto, invoke-static/direct, array-length, new-array and aget-byte/aput-byte for `byte[]`,
+//! const-string, return(-object/-void). Wide (64-bit) values, object arrays, field and
+//! new-instance opcodes are not yet handled; an unsupported opcode stops with an error naming it.
 
 use crate::dex::{Dex, DexError, Proto, ACC_NATIVE};
+use crate::ObjectId;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DalvikError {
@@ -21,42 +24,70 @@ pub enum DalvikError {
     BadPc { at: usize, len: usize },
     #[error("register v{0} out of range")]
     BadRegister(u32),
-    #[error("call to {0} returned no value where one was expected")]
-    VoidResult(String),
-    #[error("{0}")]
-    Invoke(String),
+    #[error("register v{reg} holds {held}, expected {want}")]
+    Type { reg: u32, want: &'static str, held: &'static str },
+    #[error("move-result with no pending result")]
+    NoResult,
     #[error("division by zero at insn {0}")]
     DivByZero(usize),
+    #[error("{0}")]
+    Runtime(String),
 }
 
 type Result<T> = std::result::Result<T, DalvikError>;
 
-/// How the interpreter calls a method the dex does not itself define with code: a native method,
-/// or a framework method. Returns the result (None for a void method).
-pub trait Invoker {
-    fn invoke(&mut self, class: &str, name: &str, proto: &Proto, args: &[i32]) -> std::result::Result<Option<i32>, String>;
+/// A Dalvik register value: a 32-bit primitive, or an object reference (possibly null).
+#[derive(Debug, Clone, Copy)]
+pub enum Slot {
+    Int(i32),
+    Obj(Option<ObjectId>),
 }
 
-/// Runs dex methods from one dex against an invoker for everything the dex does not define.
+impl Slot {
+    fn int(self, reg: u32) -> Result<i32> {
+        match self {
+            Slot::Int(i) => Ok(i),
+            Slot::Obj(_) => Err(DalvikError::Type { reg, want: "int", held: "object" }),
+        }
+    }
+    fn obj(self, reg: u32) -> Result<Option<ObjectId>> {
+        match self {
+            Slot::Obj(o) => Ok(o),
+            Slot::Int(0) => Ok(None), // a zero register is a null reference
+            Slot::Int(_) => Err(DalvikError::Type { reg, want: "object", held: "int" }),
+        }
+    }
+}
+
+/// Everything the interpreter cannot do on its own: call a method it does not define (native or
+/// framework) and create or access heap objects. The emulator implements this over its VM and JNI
+/// layer; a test can implement it over a bare `Vm`.
+pub trait Runtime {
+    /// Call a method the dex does not define with code, by its class descriptor, name and JVM
+    /// method descriptor (e.g. `([B)[B`). Returns the result (None for void).
+    fn invoke(&mut self, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, String>;
+    fn new_byte_array(&mut self, len: i32) -> std::result::Result<ObjectId, String>;
+    fn array_length(&mut self, array: ObjectId) -> std::result::Result<i32, String>;
+    /// `byte[]` element, sign-extended to i32 (as `aget-byte`).
+    fn aget_byte(&mut self, array: ObjectId, index: i32) -> std::result::Result<i32, String>;
+    fn aput_byte(&mut self, array: ObjectId, index: i32, value: i32) -> std::result::Result<(), String>;
+    fn new_string(&mut self, text: &str) -> std::result::Result<ObjectId, String>;
+}
+
+/// Runs dex methods from one dex against a runtime for everything the dex does not define itself.
 pub struct Interpreter<'a> {
     dex: &'a Dex,
-    invoker: &'a mut dyn Invoker,
-    /// Guards against runaway bytecode (a plugin that loops forever).
+    rt: &'a mut dyn Runtime,
     budget: u64,
 }
 
 impl<'a> Interpreter<'a> {
-    pub fn new(dex: &'a Dex, invoker: &'a mut dyn Invoker) -> Interpreter<'a> {
-        Interpreter { dex, invoker, budget: 100_000_000 }
+    pub fn new(dex: &'a Dex, rt: &'a mut dyn Runtime) -> Interpreter<'a> {
+        Interpreter { dex, rt, budget: 100_000_000 }
     }
 
-    pub fn with_budget(dex: &'a Dex, invoker: &'a mut dyn Invoker, budget: u64) -> Interpreter<'a> {
-        Interpreter { dex, invoker, budget }
-    }
-
-    /// Calls a method defined in the dex by its class descriptor, name and parameter descriptors,
-    /// with integer arguments. The method must have code (not be native).
-    pub fn call_static(&mut self, class: &str, name: &str, args: &[i32]) -> Result<Option<i32>> {
+    /// Calls a static method defined in the dex by class descriptor and name. Must have code.
+    pub fn call_static(&mut self, class: &str, name: &str, args: &[Slot]) -> Result<Option<Slot>> {
         let method = self
             .dex
             .classes()
@@ -64,18 +95,13 @@ impl<'a> Interpreter<'a> {
             .filter(|c| self.dex.type_name(c.class_type).map(|t| t == class).unwrap_or(false))
             .flat_map(|c| c.direct_methods.iter().chain(&c.virtual_methods))
             .find(|m| self.dex.method_ref(m.id).map(|(_, n, _)| n == name).unwrap_or(false))
-            .ok_or_else(|| DalvikError::Invoke(format!("no dex method {class}.{name}")))?;
-        let code = method
-            .code
-            .clone()
-            .ok_or_else(|| DalvikError::Invoke(format!("{class}.{name} has no code (abstract or native)")))?;
+            .ok_or_else(|| DalvikError::Runtime(format!("no dex method {class}.{name}")))?;
+        let code = method.code.clone().ok_or_else(|| DalvikError::Runtime(format!("{class}.{name} has no code")))?;
         self.run(&code, args)
     }
 
-    /// Runs one code item with the given integer arguments placed in the incoming registers.
-    fn run(&mut self, code: &crate::dex::Code, args: &[i32]) -> Result<Option<i32>> {
-        let mut regs = vec![0i32; code.registers as usize];
-        // Arguments occupy the last `ins` registers (Dalvik's calling convention).
+    fn run(&mut self, code: &crate::dex::Code, args: &[Slot]) -> Result<Option<Slot>> {
+        let mut regs = vec![Slot::Int(0); code.registers as usize];
         let base = code.registers as usize - code.ins as usize;
         for (i, &a) in args.iter().enumerate() {
             if let Some(r) = regs.get_mut(base + i) {
@@ -84,140 +110,169 @@ impl<'a> Interpreter<'a> {
         }
         let insns = &code.insns;
         let mut pc = 0usize;
-        let mut result_reg: Option<i32> = None; // value staged by the last call, for move-result
+        let mut result: Option<Slot> = None;
+
+        let get = |regs: &Vec<Slot>, r: u32| -> Result<Slot> { regs.get(r as usize).copied().ok_or(DalvikError::BadRegister(r)) };
+        let set = |regs: &mut Vec<Slot>, r: u32, v: Slot| -> Result<()> {
+            *regs.get_mut(r as usize).ok_or(DalvikError::BadRegister(r))? = v;
+            Ok(())
+        };
+        let geti = |regs: &Vec<Slot>, r: u32| -> Result<i32> { get(regs, r)?.int(r) };
+
         loop {
             if self.budget == 0 {
-                return Err(DalvikError::Invoke("instruction budget exhausted".into()));
+                return Err(DalvikError::Runtime("instruction budget exhausted".into()));
             }
             self.budget -= 1;
             let unit = *insns.get(pc).ok_or(DalvikError::BadPc { at: pc, len: insns.len() })?;
             let op = (unit & 0xff) as u8;
-            // Common field decodings for this unit.
             let a_nib = ((unit >> 8) & 0xf) as u32;
             let b_nib = ((unit >> 12) & 0xf) as u32;
             let aa = (unit >> 8) as u32 & 0xff;
 
-            let get = |regs: &Vec<i32>, r: u32| -> Result<i32> { regs.get(r as usize).copied().ok_or(DalvikError::BadRegister(r)) };
-            let set = |regs: &mut Vec<i32>, r: u32, v: i32| -> Result<()> {
-                *regs.get_mut(r as usize).ok_or(DalvikError::BadRegister(r))? = v;
-                Ok(())
-            };
-
             match op {
-                0x00 => pc += 1, // nop (and payload spacers, which control flow never falls into)
+                0x00 => pc += 1, // nop
                 0x01 => {
-                    // move vA, vB (12x)
                     let v = get(&regs, b_nib)?;
                     set(&mut regs, a_nib, v)?;
                     pc += 1;
                 }
                 0x02 => {
-                    // move/from16 vAA, vBBBB
-                    let src = insns[pc + 1] as u32;
-                    let v = get(&regs, src)?;
+                    let v = get(&regs, insns[pc + 1] as u32)?;
                     set(&mut regs, aa, v)?;
                     pc += 2;
                 }
-                0x0a => {
-                    // move-result vAA
-                    let v = result_reg.ok_or_else(|| DalvikError::Invoke("move-result with no pending result".into()))?;
+                0x0a | 0x0c => {
+                    // move-result / move-result-object vAA
+                    let v = result.ok_or(DalvikError::NoResult)?;
                     set(&mut regs, aa, v)?;
                     pc += 1;
                 }
-                0x0e => return Ok(None),       // return-void
-                0x0f => return Ok(Some(get(&regs, aa)?)), // return vAA
+                0x0e => return Ok(None),             // return-void
+                0x0f | 0x11 => return Ok(Some(get(&regs, aa)?)), // return / return-object vAA
                 0x12 => {
-                    // const/4 vA, #+B (signed 4-bit)
-                    set(&mut regs, a_nib, sign_extend(b_nib, 4))?;
+                    set(&mut regs, a_nib, Slot::Int(sign_extend(b_nib, 4)))?;
                     pc += 1;
                 }
                 0x13 => {
-                    // const/16 vAA, #+BBBB
-                    set(&mut regs, aa, insns[pc + 1] as i16 as i32)?;
+                    set(&mut regs, aa, Slot::Int(insns[pc + 1] as i16 as i32))?;
                     pc += 2;
                 }
                 0x14 => {
-                    // const vAA, #+BBBBBBBB
-                    let lo = insns[pc + 1] as u32;
-                    let hi = insns[pc + 2] as u32;
-                    set(&mut regs, aa, ((hi << 16) | lo) as i32)?;
+                    let v = ((insns[pc + 2] as u32) << 16) | insns[pc + 1] as u32;
+                    set(&mut regs, aa, Slot::Int(v as i32))?;
                     pc += 3;
                 }
                 0x15 => {
-                    // const/high16 vAA, #+BBBB0000
-                    set(&mut regs, aa, ((insns[pc + 1] as u32) << 16) as i32)?;
+                    set(&mut regs, aa, Slot::Int(((insns[pc + 1] as u32) << 16) as i32))?;
                     pc += 2;
                 }
-                0x28 => {
-                    // goto +AA (signed 8-bit); offset 0 is not valid, so no need to guard
-                    pc = (pc as i64 + sign_extend(aa, 8) as i64) as usize;
+                0x1a => {
+                    // const-string vAA, string@BBBB
+                    let text = self.dex.string(insns[pc + 1] as u32)?.to_string();
+                    let id = self.rt.new_string(&text).map_err(DalvikError::Runtime)?;
+                    set(&mut regs, aa, Slot::Obj(Some(id)))?;
+                    pc += 2;
                 }
-                0x29 => {
-                    // goto/16 +AAAA
-                    pc = (pc as i64 + insns[pc + 1] as i16 as i64) as usize;
+                0x21 => {
+                    // array-length vA, vB
+                    let array = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("array-length of null".into()))?;
+                    let len = self.rt.array_length(array).map_err(DalvikError::Runtime)?;
+                    set(&mut regs, a_nib, Slot::Int(len))?;
+                    pc += 1;
                 }
+                0x23 => {
+                    // new-array vA, vB, type@CCCC (only byte[] is handled)
+                    let ty = self.dex.type_name(insns[pc + 1] as u32)?;
+                    if ty != "[B" {
+                        return Err(DalvikError::Runtime(format!("new-array of unsupported type {ty}")));
+                    }
+                    let len = geti(&regs, b_nib)?;
+                    let id = self.rt.new_byte_array(len).map_err(DalvikError::Runtime)?;
+                    set(&mut regs, a_nib, Slot::Obj(Some(id)))?;
+                    pc += 2;
+                }
+                0x28 => pc = (pc as i64 + sign_extend(aa, 8) as i64) as usize, // goto +AA
+                0x29 => pc = (pc as i64 + insns[pc + 1] as i16 as i64) as usize, // goto/16
                 0x32..=0x37 => {
-                    // if-test vA, vB, +CCCC (eq,ne,lt,ge,gt,le)
                     let off = insns[pc + 1] as i16 as i64;
-                    if compare(op - 0x32, get(&regs, a_nib)?, get(&regs, b_nib)?) {
+                    if compare(op - 0x32, geti(&regs, a_nib)?, geti(&regs, b_nib)?) {
                         pc = (pc as i64 + off) as usize;
                     } else {
                         pc += 2;
                     }
                 }
                 0x38..=0x3d => {
-                    // if-testz vAA, +CCCC (eqz,nez,ltz,gez,gtz,lez)
                     let off = insns[pc + 1] as i16 as i64;
-                    if compare(op - 0x38, get(&regs, aa)?, 0) {
+                    if compare(op - 0x38, geti(&regs, aa)?, 0) {
                         pc = (pc as i64 + off) as usize;
                     } else {
                         pc += 2;
                     }
+                }
+                0x48 => {
+                    // aget-byte vAA, vBB, vCC
+                    let array = get(&regs, (insns[pc + 1] & 0xff) as u32)?.obj((insns[pc + 1] & 0xff) as u32)?;
+                    let array = array.ok_or_else(|| DalvikError::Runtime("aget-byte on null".into()))?;
+                    let index = geti(&regs, (insns[pc + 1] >> 8) as u32)?;
+                    let v = self.rt.aget_byte(array, index).map_err(DalvikError::Runtime)?;
+                    set(&mut regs, aa, Slot::Int(v))?;
+                    pc += 2;
+                }
+                0x4f => {
+                    // aput-byte vAA, vBB, vCC
+                    let value = geti(&regs, aa)?;
+                    let array = get(&regs, (insns[pc + 1] & 0xff) as u32)?.obj((insns[pc + 1] & 0xff) as u32)?;
+                    let array = array.ok_or_else(|| DalvikError::Runtime("aput-byte on null".into()))?;
+                    let index = geti(&regs, (insns[pc + 1] >> 8) as u32)?;
+                    self.rt.aput_byte(array, index, value).map_err(DalvikError::Runtime)?;
+                    pc += 2;
                 }
                 0x70 | 0x71 => {
                     // invoke-direct / invoke-static {regs}, meth@BBBB (35c)
                     let count = (unit >> 12) & 0xf;
                     let method = insns[pc + 1] as u32;
                     let regs_unit = insns[pc + 2];
-                    let g = a_nib; // the 5th register, if count == 5
                     let arg_regs = [
                         (regs_unit & 0xf) as u32,
                         ((regs_unit >> 4) & 0xf) as u32,
                         ((regs_unit >> 8) & 0xf) as u32,
                         ((regs_unit >> 12) & 0xf) as u32,
-                        g,
+                        a_nib,
                     ];
-                    let args: Vec<i32> = arg_regs.iter().take(count as usize).map(|&r| get(&regs, r)).collect::<Result<_>>()?;
-                    result_reg = self.invoke(method, &args)?;
+                    let args: Vec<Slot> = arg_regs.iter().take(count as usize).map(|&r| get(&regs, r)).collect::<Result<_>>()?;
+                    result = self.invoke(method, &args)?;
                     pc += 3;
                 }
-                // int binop vAA, vBB, vCC (23x): add,sub,mul,div,rem,and,or,xor,shl,shr,ushr
-                0x90..=0x9a => {
-                    let bb = (insns[pc + 1] & 0xff) as u32;
-                    let cc = (insns[pc + 1] >> 8) as u32;
-                    let v = int_binop(op - 0x90, get(&regs, bb)?, get(&regs, cc)?, pc)?;
-                    set(&mut regs, aa, v)?;
-                    pc += 2;
-                }
-                // int binop/2addr vA, vB (12x)
-                0xb0..=0xba => {
-                    let v = int_binop(op - 0xb0, get(&regs, a_nib)?, get(&regs, b_nib)?, pc)?;
-                    set(&mut regs, a_nib, v)?;
+                // int-to-byte/char/short vA, vB
+                0x8d..=0x8f => {
+                    let v = geti(&regs, b_nib)?;
+                    let v = match op {
+                        0x8d => v as i8 as i32,
+                        0x8e => v as u16 as i32,
+                        _ => v as i16 as i32,
+                    };
+                    set(&mut regs, a_nib, Slot::Int(v))?;
                     pc += 1;
                 }
-                // int binop/lit16 vA, vB, #+CCCC (22s): add,rsub,mul,div,rem,and,or,xor
-                0xd0..=0xd7 => {
-                    let lit = insns[pc + 1] as i16 as i32;
-                    let v = int_lit(op - 0xd0, get(&regs, b_nib)?, lit, pc)?;
-                    set(&mut regs, a_nib, v)?;
+                0x90..=0x9a => {
+                    let v = int_binop(op - 0x90, geti(&regs, (insns[pc + 1] & 0xff) as u32)?, geti(&regs, (insns[pc + 1] >> 8) as u32)?, pc)?;
+                    set(&mut regs, aa, Slot::Int(v))?;
                     pc += 2;
                 }
-                // int binop/lit8 vAA, vBB, #+CC (22b): add,rsub,mul,div,rem,and,or,xor,shl,shr,ushr
+                0xb0..=0xba => {
+                    let v = int_binop(op - 0xb0, geti(&regs, a_nib)?, geti(&regs, b_nib)?, pc)?;
+                    set(&mut regs, a_nib, Slot::Int(v))?;
+                    pc += 1;
+                }
+                0xd0..=0xd7 => {
+                    let v = int_lit(op - 0xd0, geti(&regs, b_nib)?, insns[pc + 1] as i16 as i32, pc)?;
+                    set(&mut regs, a_nib, Slot::Int(v))?;
+                    pc += 2;
+                }
                 0xd8..=0xe2 => {
-                    let bb = (insns[pc + 1] & 0xff) as u32;
-                    let lit = (insns[pc + 1] >> 8) as i8 as i32;
-                    let v = int_lit(op - 0xd8, get(&regs, bb)?, lit, pc)?;
-                    set(&mut regs, aa, v)?;
+                    let v = int_lit(op - 0xd8, geti(&regs, (insns[pc + 1] & 0xff) as u32)?, (insns[pc + 1] >> 8) as i8 as i32, pc)?;
+                    set(&mut regs, aa, Slot::Int(v))?;
                     pc += 2;
                 }
                 _ => return Err(DalvikError::UnsupportedOpcode { op, at: pc }),
@@ -225,12 +280,9 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Invokes a method by its `method_id` index: runs it here if the dex defines its code, else
-    /// hands it to the invoker (native and framework methods).
-    fn invoke(&mut self, method_index: u32, args: &[i32]) -> Result<Option<i32>> {
+    fn invoke(&mut self, method_index: u32, args: &[Slot]) -> Result<Option<Slot>> {
         let (class, name, _) = self.dex.method_ref(method_index)?;
         let (class, name) = (class.to_string(), name.to_string());
-        // A method defined in this dex with code is run by the interpreter.
         let defined = self
             .dex
             .classes()
@@ -245,19 +297,27 @@ impl<'a> Interpreter<'a> {
         {
             return self.run(code, args);
         }
-        // Otherwise (native, or not defined here): out through the invoker.
-        let proto = self.dex.method_ref(method_index)?.2.clone();
-        self.invoker.invoke(&class, &name, &proto, args).map_err(DalvikError::Invoke)
+        let descriptor = self.descriptor(self.dex.method_ref(method_index)?.2)?;
+        self.rt.invoke(&class, &name, &descriptor, args).map_err(DalvikError::Runtime)
+    }
+
+    /// The JVM method descriptor for a prototype, e.g. `(II)I` or `([B)[B`, from the dex type pool.
+    fn descriptor(&self, proto: &Proto) -> Result<String> {
+        let mut s = String::from("(");
+        for &p in &proto.params {
+            s.push_str(self.dex.type_name(p)?);
+        }
+        s.push(')');
+        s.push_str(self.dex.type_name(proto.return_type)?);
+        Ok(s)
     }
 }
 
-/// Sign-extends the low `bits` of `v` to i32.
 fn sign_extend(v: u32, bits: u32) -> i32 {
     let shift = 32 - bits;
     ((v << shift) as i32) >> shift
 }
 
-/// The six `if-test` comparisons, indexed by `op - 0x32` (eq,ne,lt,ge,gt,le).
 fn compare(kind: u8, a: i32, b: i32) -> bool {
     match kind {
         0 => a == b,
@@ -269,8 +329,6 @@ fn compare(kind: u8, a: i32, b: i32) -> bool {
     }
 }
 
-/// The int binops, indexed by offset from the add opcode in each family
-/// (add,sub,mul,div,rem,and,or,xor,shl,shr,ushr).
 fn int_binop(kind: u8, a: i32, b: i32, pc: usize) -> Result<i32> {
     Ok(match kind {
         0 => a.wrapping_add(b),
@@ -297,24 +355,60 @@ fn int_binop(kind: u8, a: i32, b: i32, pc: usize) -> Result<i32> {
     })
 }
 
-/// The literal int binops (add,rsub,mul,div,rem,and,or,xor,shl,shr,ushr); rsub is `lit - v`.
 fn int_lit(kind: u8, v: i32, lit: i32, pc: usize) -> Result<i32> {
-    Ok(match kind {
-        1 => lit.wrapping_sub(v), // rsub-int
-        _ => int_binop(if kind == 0 { 0 } else { kind }, v, lit, pc)?,
-    })
+    match kind {
+        1 => Ok(lit.wrapping_sub(v)), // rsub-int
+        _ => int_binop(kind, v, lit, pc),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dex::Dex;
+    use crate::Vm;
 
-    struct NoNatives;
-    impl Invoker for NoNatives {
-        fn invoke(&mut self, class: &str, name: &str, _: &Proto, _: &[i32]) -> std::result::Result<Option<i32>, String> {
-            Err(format!("unexpected native {class}.{name}"))
+    /// A runtime backed by a bare VM: arrays and strings live in its heap; the only native is a
+    /// fake doCommand.
+    struct TestRuntime {
+        vm: Vm,
+    }
+    impl Runtime for TestRuntime {
+        fn invoke(&mut self, class: &str, name: &str, _: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, String> {
+            match (class, name) {
+                ("Lplugin/Orchestrator;", "doCommand") => {
+                    let (a, b) = (as_int(args[0])?, as_int(args[1])?);
+                    Ok(Some(Slot::Int(a * 1000 + b)))
+                }
+                _ => Err(format!("unexpected {class}.{name}")),
+            }
         }
+        fn new_byte_array(&mut self, len: i32) -> std::result::Result<ObjectId, String> {
+            Ok(self.vm.new_bytes(&vec![0u8; len.max(0) as usize]))
+        }
+        fn array_length(&mut self, array: ObjectId) -> std::result::Result<i32, String> {
+            self.vm.array(array).map(|a| a.len() as i32).ok_or_else(|| "not an array".into())
+        }
+        fn aget_byte(&mut self, array: ObjectId, index: i32) -> std::result::Result<i32, String> {
+            let b = self.vm.bytes(array).ok_or("not a byte[]")?;
+            b.get(index as usize).map(|&x| x as i8 as i32).ok_or_else(|| "index out of bounds".into())
+        }
+        fn aput_byte(&mut self, array: ObjectId, index: i32, value: i32) -> std::result::Result<(), String> {
+            match self.vm.array_mut(array) {
+                Some(crate::heap::Array::Byte(v)) => {
+                    *v.get_mut(index as usize).ok_or("index out of bounds")? = value as i8;
+                    Ok(())
+                }
+                _ => Err("not a byte[]".into()),
+            }
+        }
+        fn new_string(&mut self, text: &str) -> std::result::Result<ObjectId, String> {
+            Ok(self.vm.new_string(text))
+        }
+    }
+
+    fn as_int(s: Slot) -> std::result::Result<i32, String> {
+        s.int(0).map_err(|e| e.to_string())
     }
 
     fn plugin() -> Option<Dex> {
@@ -322,47 +416,57 @@ mod tests {
         Dex::parse(&std::fs::read(path).ok()?).ok()
     }
 
+    fn runtime() -> TestRuntime {
+        TestRuntime { vm: Vm::new(0x1_0000_0000, 0x2_0000_0000) }
+    }
+
     #[test]
     fn runs_pure_arithmetic() {
         let Some(dex) = plugin() else {
-            eprintln!("plugin.dex not built; skipped");
             return;
         };
-        let mut inv = NoNatives;
-        let mut interp = Interpreter::new(&dex, &mut inv);
-        assert_eq!(interp.call_static("Lplugin/Orchestrator;", "add", &[20, 22]).unwrap(), Some(42));
-    }
-
-    /// The signing orchestrator: a bytecode loop that calls the native doCommand four times and
-    /// folds the results. This is F10's shape — dex drives the native with no hand-written glue.
-    struct FakeNative;
-    impl Invoker for FakeNative {
-        fn invoke(&mut self, class: &str, name: &str, _: &Proto, args: &[i32]) -> std::result::Result<Option<i32>, String> {
-            match (class, name) {
-                ("Lplugin/Orchestrator;", "doCommand") => Ok(Some(args[0] * 1000 + args[1])),
-                _ => Err(format!("unexpected {class}.{name}")),
-            }
-        }
+        let mut rt = runtime();
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        let r = interp.call_static("Lplugin/Orchestrator;", "add", &[Slot::Int(20), Slot::Int(22)]).unwrap();
+        assert!(matches!(r, Some(Slot::Int(42))));
     }
 
     #[test]
     fn runs_loop_and_native_calls() {
         let Some(dex) = plugin() else {
-            eprintln!("plugin.dex not built; skipped");
             return;
         };
-        // Reference computed by hand from the Java: acc = acc*31 + doCommand(i+1, seed+i), i in 0..4.
         let expected = {
             let mut acc: i32 = 0;
             for i in 0..4 {
-                let r = (i + 1) * 1000 + (5 + i);
-                acc = acc.wrapping_mul(31).wrapping_add(r);
+                acc = acc.wrapping_mul(31).wrapping_add((i + 1) * 1000 + (5 + i));
             }
             acc
         };
-        let mut inv = FakeNative;
-        let mut interp = Interpreter::new(&dex, &mut inv);
-        assert_eq!(interp.call_static("Lplugin/Orchestrator;", "sign", &[5]).unwrap(), Some(expected));
+        let mut rt = runtime();
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        let r = interp.call_static("Lplugin/Orchestrator;", "sign", &[Slot::Int(5)]).unwrap();
+        assert!(matches!(r, Some(Slot::Int(v)) if v == expected));
         assert_eq!(expected, 31964946);
+    }
+
+    #[test]
+    fn runs_byte_array_transform() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let input = rt.vm.new_bytes(&[1, 2, 3]);
+        rt.vm.pin(input);
+        let out = {
+            let mut interp = Interpreter::new(&dex, &mut rt);
+            match interp.call_static("Lplugin/Orchestrator;", "transform", &[Slot::Obj(Some(input))]).unwrap() {
+                Some(Slot::Obj(Some(id))) => id,
+                other => panic!("{other:?}"),
+            }
+        };
+        // out[i] = (byte)((data[i] & 0xff) * 1000 + i): 1000, 2001, 3002 -> low 8 bits.
+        let bytes = rt.vm.bytes(out).unwrap();
+        assert_eq!(bytes, vec![1000u32 as u8, 2001u32 as u8, 3002u32 as u8]);
     }
 }
