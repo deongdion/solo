@@ -13,3 +13,20 @@ mkdir -p out
 "$D8" --min-api 23 --output out $(find out -name '*.class')
 mv out/classes.dex plugin.dex
 echo "built $here/plugin.dex"
+
+# The companion native libplugin.so (Java_plugin_Orchestrator_doCommand) for both arches, built
+# like bench/jni (LLVM, no libc; doCommand needs none).
+LLVM="${LLVM:-/c/Program Files/LLVM/bin}"
+JDK_INCLUDE="${JDK_INCLUDE:-/c/Program Files/Eclipse Adoptium/jdk-21.0.12.101-hotspot/include}"
+build_native() {
+    out=$1
+    target=$2
+    extra=$3
+    mkdir -p "$out"
+    "$LLVM/clang" --target="$target" $extra -O2 -fPIC -shared -nostdlib -fuse-ld=lld -fno-stack-protector \
+        -I"$here/../jni/include" -I"$JDK_INCLUDE" plugin.c -Wl,-soname,libplugin.so -Wl,--no-undefined \
+        -o "$out/libplugin.so"
+    echo "built $here/$out/libplugin.so"
+}
+build_native arm64 aarch64-linux-android23 ""
+build_native arm32 armv7a-linux-androideabi23 "-mthumb"

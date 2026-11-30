@@ -16,6 +16,7 @@ mod jni;
 pub mod pool;
 pub mod report;
 mod tracing;
+mod plugin;
 mod unpack;
 
 use std::path::PathBuf;
@@ -34,6 +35,7 @@ pub use inspect::tracediff::{first_divergence, Divergence, Step};
 pub use tracing::MemoryAccess;
 pub use unpack::{UnpackConfig, Unpacked};
 pub use host::HostFunction;
+pub use javavm::dex::Dex;
 pub use javavm::{self, JType, Jni, ObjectId, UnhandledPolicy, Value, Vm};
 pub use jni::OnLoadEvent;
 pub use report::{Crash, StopKind, Summary};
@@ -119,6 +121,8 @@ pub enum Error {
     NoSymbol(String),
     #[error("unpack: {0}")]
     Unpack(String),
+    #[error("dex plugin: {0}")]
+    Plugin(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
