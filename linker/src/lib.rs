@@ -398,7 +398,9 @@ impl Linker {
             0
         };
         if let Some(symtab) = get(DT_SYMTAB) {
-            module.symbols.symtab = memory.read_vec(addr(symtab), count * if is64 { 24 } else { 16 })?;
+            let entsize = if is64 { 24 } else { 16 } as u64;
+            let count = symtab_len(&tags, symtab, count, entsize);
+            module.symbols.symtab = memory.read_vec(addr(symtab), count * entsize as usize)?;
         }
         for (tag, value) in &tags {
             if *tag == DT_NEEDED {
@@ -435,6 +437,26 @@ impl Linker {
     }
 }
 
+/// How many entries to read from DT_SYMTAB. The table has no stored length: a relocation may
+/// reference any index, and a packer can append entries past the hash chains, reachable only by
+/// direct index (STEALIEN AppSuit does this for 6 libc imports whose JUMP_SLOTs sit above the hash's
+/// symbol count). bionic indexes DT_SYMTAB with no bound, so cap the table not at the hash count but
+/// at the nearest dynamic table that follows it in memory (conventionally the string table),
+/// whichever is larger. Truncating at the hash count would leave those JUMP_SLOTs resolving to 0 and
+/// the binary branch through a null PLT slot during its initializer.
+fn symtab_len(tags: &[(u64, u64)], symtab: u64, hash_count: usize, entsize: u64) -> usize {
+    const AFTER: &[u64] = &[
+        DT_STRTAB, DT_HASH, DT_GNU_HASH, DT_RELA, DT_REL, DT_JMPREL, DT_RELR, DT_ANDROID_REL,
+        DT_ANDROID_RELA, DT_PLTGOT, DT_VERSYM, DT_VERDEF, DT_VERNEED,
+    ];
+    let next = tags
+        .iter()
+        .filter(|(tag, v)| AFTER.contains(tag) && *v > symtab)
+        .map(|(_, v)| *v)
+        .min();
+    next.map_or(hash_count, |next| (((next - symtab) / entsize) as usize).max(hash_count))
+}
+
 fn read_gnu_hash(memory: &machine::Memory, at: u64, is64: bool) -> Result<(GnuHash, usize), Error> {
     let nbuckets = memory.read_u32(at)? as usize;
     let symoffset = memory.read_u32(at + 4)?;
@@ -460,4 +482,27 @@ fn read_gnu_hash(memory: &machine::Memory, at: u64, is64: bool) -> Result<(GnuHa
             chains = raw.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         }
     Ok((GnuHash { symoffset, buckets, chains }, count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symtab_len_extends_past_hash_count_to_the_string_table() {
+        // AArch64 layout from STEALIEN AppSuit: DT_SYMTAB at 0x2c0, DT_STRTAB at 0x8498, a SysV
+        // hash reporting 1379 symbols, but 6 more appended before the string table. bionic indexes
+        // the table directly, so JUMP_SLOTs referencing symbols 1379..=1384 must be readable.
+        let tags = [(DT_SYMTAB, 0x2c0), (DT_STRTAB, 0x8498), (DT_HASH, 0x139a0), (DT_JMPREL, 0x21350)];
+        assert_eq!(symtab_len(&tags, 0x2c0, 1379, 24), 1385);
+    }
+
+    #[test]
+    fn symtab_len_keeps_the_hash_count_when_no_table_follows() {
+        // Nothing sits above the symbol table (or only the hash count is known): fall back to it.
+        assert_eq!(symtab_len(&[(DT_SYMTAB, 0x1000)], 0x1000, 42, 24), 42);
+        // A following table smaller than the hash count never shrinks the table.
+        let tags = [(DT_SYMTAB, 0x1000), (DT_STRTAB, 0x1030)];
+        assert_eq!(symtab_len(&tags, 0x1000, 42, 24), 42);
+    }
 }

@@ -17,6 +17,7 @@ pub const PF_R: u32 = 4;
 pub const DT_NULL: u64 = 0;
 pub const DT_NEEDED: u64 = 1;
 pub const DT_PLTRELSZ: u64 = 2;
+pub const DT_PLTGOT: u64 = 3;
 pub const DT_HASH: u64 = 4;
 pub const DT_STRTAB: u64 = 5;
 pub const DT_SYMTAB: u64 = 6;
@@ -42,6 +43,9 @@ pub const DT_ANDROID_RELSZ: u64 = 0x6000_0010;
 pub const DT_ANDROID_RELA: u64 = 0x6000_0011;
 pub const DT_ANDROID_RELASZ: u64 = 0x6000_0012;
 pub const DT_GNU_HASH: u64 = 0x6fff_fef5;
+pub const DT_VERSYM: u64 = 0x6fff_fff0;
+pub const DT_VERDEF: u64 = 0x6fff_fffc;
+pub const DT_VERNEED: u64 = 0x6fff_fffe;
 pub const DF_SYMBOLIC: u64 = 2;
 
 #[derive(Debug, Clone, Copy)]
