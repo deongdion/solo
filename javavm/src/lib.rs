@@ -234,6 +234,9 @@ pub struct Vm {
     pub caller: u64,
     /// The process clock, shared with the kernel by the runtime (`System.currentTimeMillis`).
     pub clock: device::Clock,
+    /// JVM system properties (`System.getProperty`), populated by the embedder (`os.arch` and the
+    /// like). Distinct from Android's `__system_property_get`, which the runtime hooks in libc.
+    pub system_properties: HashMap<String, String>,
 }
 
 impl Vm {
@@ -270,6 +273,7 @@ impl Vm {
             java_vm: self.java_vm,
             caller: self.caller,
             clock: self.clock.clone(),
+            system_properties: self.system_properties.clone(),
         })
     }
 
@@ -299,6 +303,7 @@ impl Vm {
             java_vm: 0,
             caller: 0,
             clock: device::Clock::default(),
+            system_properties: HashMap::new(),
         };
         // java/lang/Class must exist before any Class object can be made.
         let class_class = ClassId(0);

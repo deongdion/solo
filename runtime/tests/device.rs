@@ -113,6 +113,9 @@ fn run(arch: Arch) {
     for tell in ["goldfish", "ranchu", "Goldfish"] {
         assert!(!cpuinfo.contains(tell), "cpuinfo names {tell}");
     }
+    // The JVM os.arch system property matches the emulated CPU (JNA keys its native layout on it).
+    assert_eq!(emu.vm.system_properties.get("os.arch").map(String::as_str), Some(if arch == Arch::Arm64 { "aarch64" } else { "arm" }));
+
     // TracerPid is 0: the process is not being traced.
     let status = read_file(&mut emu, libc, "/proc/self/status");
     assert!(status.contains("TracerPid:\t0"), "{status}");

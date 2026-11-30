@@ -562,6 +562,14 @@ pub(crate) fn static_call(vm: &mut Vm, call: &Call, key: &str) -> JResult<Option
         ("java/lang/System", "currentTimeMillis()J") => Value::Long((vm.clock.realtime_ns() / 1_000_000) as i64),
         ("java/lang/System", "nanoTime()J") => Value::Long(vm.clock.monotonic_ns() as i64),
         ("java/lang/System", "identityHashCode(Ljava/lang/Object;)I") => Value::Int(a[0].object().map_or(0, identity_hash)),
+        ("java/lang/System", "getProperty(Ljava/lang/String;)Ljava/lang/String;") | ("java/lang/System", "getProperty(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") => {
+            let key = text(vm, 0).ok_or_else(|| throw(vm, "java/lang/NullPointerException", "key is null"))?;
+            match vm.system_properties.get(&key).cloned() {
+                Some(value) => new_string(vm, &value),
+                // Two-argument form falls back to the supplied default; one-argument form to null.
+                None => a.get(1).copied().unwrap_or(Value::Null),
+            }
+        }
         ("java/nio/charset/Charset", "forName(Ljava/lang/String;)Ljava/nio/charset/Charset;") => {
             let name = text(vm, 0).ok_or_else(|| throw(vm, "java/lang/IllegalArgumentException", "null charset name"))?;
             if encode(&[], &name).is_none() {
@@ -578,6 +586,22 @@ fn charset(vm: &mut Vm, name: &str) -> ObjectId {
 }
 
 /// `StandardCharsets.UTF_8` and friends, `Boolean.TRUE`/`FALSE`.
+/// The primitive a boxed-type wrapper class describes with its `TYPE` field, e.g. `Integer` -> int.
+fn primitive_type_name(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "java/lang/Void" => "void",
+        "java/lang/Boolean" => "boolean",
+        "java/lang/Byte" => "byte",
+        "java/lang/Character" => "char",
+        "java/lang/Short" => "short",
+        "java/lang/Integer" => "int",
+        "java/lang/Long" => "long",
+        "java/lang/Float" => "float",
+        "java/lang/Double" => "double",
+        _ => return None,
+    })
+}
+
 pub(crate) fn static_field(vm: &mut Vm, field: &FieldAccess) -> Option<Value> {
     if field.this.is_some() {
         return None;
@@ -591,6 +615,17 @@ pub(crate) fn static_field(vm: &mut Vm, field: &FieldAccess) -> Option<Value> {
         ("java/nio/charset/StandardCharsets", "UTF_16") => "UTF-16",
         ("java/lang/Boolean", "TRUE") => return box_value(vm, Value::Boolean(true)).map(Value::Object),
         ("java/lang/Boolean", "FALSE") => return box_value(vm, Value::Boolean(false)).map(Value::Object),
+        // The primitive-type Class fields (Integer.TYPE, Void.TYPE, ...), reflection JNA and other
+        // libraries read in JNI_OnLoad. Each is the Class object of a class named by the primitive,
+        // kept stable (a static final) so repeated reads and identity comparisons agree.
+        (_, "TYPE") if primitive_type_name(field.class).is_some() => {
+            let primitive = primitive_type_name(field.class).unwrap();
+            let class = vm.class(primitive);
+            let object = vm.class_info(class).object;
+            let holder = vm.class(field.class);
+            vm.class_info_mut(holder).statics.insert("TYPE".to_string(), Value::Object(object));
+            return Some(Value::Object(object));
+        }
         _ => return None,
     };
     let object = charset(vm, name);
@@ -603,6 +638,24 @@ pub(crate) fn static_field(vm: &mut Vm, field: &FieldAccess) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primitive_type_fields_are_distinct_classes() {
+        let mut vm = Vm::new(0x1_0000_0000, 0x2_0000_0000);
+        crate::install(&mut vm);
+        let class_ty = JType::Object("java/lang/Class".into());
+        let read = |vm: &mut Vm, class: &str| {
+            let f = FieldAccess { class, name: "TYPE", desc: "Ljava/lang/Class;", ty: &class_ty, this: None };
+            static_field(vm, &f).and_then(|v| v.object())
+        };
+        let void = read(&mut vm, "java/lang/Void").expect("Void.TYPE");
+        let int = read(&mut vm, "java/lang/Integer").expect("Integer.TYPE");
+        assert_ne!(void, int, "each primitive has its own Class");
+        // A static final reads the same object every time.
+        assert_eq!(read(&mut vm, "java/lang/Void"), Some(void));
+        // A non-primitive class has no TYPE field.
+        assert_eq!(primitive_type_name("java/lang/String"), None);
+    }
 
     #[test]
     fn doubles_print_like_java() {

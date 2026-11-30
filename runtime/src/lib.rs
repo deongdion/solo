@@ -255,6 +255,23 @@ impl Emulator {
             profile: None,
         };
         emulator.vm.clock = emulator.kernel.clock.clone();
+        // JVM system properties the models answer `System.getProperty` from. os.arch drives how a
+        // library such as JNA selects its native layout, so it must match the emulated CPU.
+        let os_arch = if arch == Arch::Arm64 { "aarch64" } else { "arm" };
+        for (key, value) in [
+            ("os.arch", os_arch),
+            ("os.name", "Linux"),
+            ("java.vm.name", "Dalvik"),
+            ("java.vm.vendor", "The Android Project"),
+            ("java.vendor", "The Android Project"),
+            ("java.specification.version", "0.9"),
+            ("file.separator", "/"),
+            ("path.separator", ":"),
+            ("line.separator", "\n"),
+            ("user.dir", "/"),
+        ] {
+            emulator.vm.system_properties.insert(key.to_string(), value.to_string());
+        }
         emulator.setup(&options.env)?;
         emulator.install_jni()?;
         if options.java_models {
