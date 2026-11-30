@@ -43,13 +43,33 @@ impl Runtime for EmuRuntime<'_> {
         if class == "Ljava/lang/Object;" && name == "<init>" {
             return Ok(None);
         }
-        let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
+        let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class).to_string();
         let values: Vec<Value> = args.iter().map(slot_to_value).collect();
-        match self.emu.call_method(this, internal, name, descriptor, &values) {
-            Ok(Value::Void) => Ok(None),
-            Ok(v) => Ok(Some(value_to_slot(v))),
-            Err(e) => Err(e.to_string()),
+        // A guest-native instance method (bound in the library) runs through call_method, the same
+        // JNI path the host uses. A method with no native — the VM's built-in models (String,
+        // StringBuilder, boxed primitives, collections, …), the way a plugin builds a token —
+        // runs through the VM handler, with <init> dispatched as a constructor so a model sets up
+        // its backing data on `this`.
+        if self.emu.find_native(&internal, name, descriptor, false, Some(this)).is_some() {
+            return match self.emu.call_method(this, &internal, name, descriptor, &values) {
+                Ok(Value::Void) => Ok(None),
+                Ok(v) => Ok(Some(value_to_slot(v))),
+                Err(e) => Err(e.to_string()),
+            };
         }
+        let kind = if name == "<init>" { javavm::CallKind::Constructor } else { javavm::CallKind::Virtual };
+        let class_id = self.emu.vm.class(&internal);
+        let index = self.emu.vm.method_id(class_id, name, descriptor, false).ok_or_else(|| format!("bad descriptor {descriptor}"))?;
+        let method = self.emu.vm.method(index).ok_or("no such method")?.clone();
+        let result = self.emu.vm.invoke(kind, &method, Some(this), &values).map_err(|e| e.to_string())?;
+        if let Some(exc) = self.emu.vm.pending.take() {
+            return Err(format!("Java exception: {}", self.emu.vm.describe_throwable(exc)));
+        }
+        Ok(match result {
+            _ if kind == javavm::CallKind::Constructor => None,
+            Value::Void => None,
+            v => Some(value_to_slot(v)),
+        })
     }
     fn new_instance(&mut self, class: &str) -> Result<ObjectId, String> {
         let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);

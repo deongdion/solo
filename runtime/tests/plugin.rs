@@ -85,6 +85,16 @@ fn run(arch: Arch) {
         .run_dex_static(&dex, "Lplugin/Orchestrator;", "collect", &[Value::Object(data)])
         .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
     assert_eq!(collect.unwrap().as_i32(), 6003); // 1000 + 2001 + 3002
+
+    // label(int): builds "cmd-" + doCommand(n,0) with the VM's StringBuilder/String models driven
+    // from bytecode (new-instance + <init> + append + toString routed through the VM handler).
+    let label = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "label", &[Value::Int(7)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()))
+        .expect("String result")
+        .object()
+        .expect("object");
+    assert_eq!(emu.vm.string(label).as_deref(), Some("cmd-7000")); // doCommand(7,0) = 7000
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

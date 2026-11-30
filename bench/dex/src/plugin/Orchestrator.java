@@ -34,6 +34,12 @@ public class Orchestrator {
         }
     }
 
+    // Builds a String token from a native result: exercises invoke-virtual to the VM's built-in
+    // StringBuilder/String models (javac/d8 desugar `+` to StringBuilder at this min-api).
+    public static String label(int n) {
+        return "cmd-" + doCommand(n, 0);
+    }
+
     public static int collect(byte[] data) {
         Accumulator acc = new Accumulator();
         for (int i = 0; i < data.length; i++) {
