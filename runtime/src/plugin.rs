@@ -37,6 +37,33 @@ impl Runtime for EmuRuntime<'_> {
             Err(e) => Err(e.to_string()),
         }
     }
+    fn invoke_instance(&mut self, this: ObjectId, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> Result<Option<Slot>, String> {
+        // java.lang.Object's constructor does nothing observable; a dex <init> chain bottoms out
+        // here, and the VM has no model for it, so treat it as a no-op.
+        if class == "Ljava/lang/Object;" && name == "<init>" {
+            return Ok(None);
+        }
+        let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
+        let values: Vec<Value> = args.iter().map(slot_to_value).collect();
+        match self.emu.call_method(this, internal, name, descriptor, &values) {
+            Ok(Value::Void) => Ok(None),
+            Ok(v) => Ok(Some(value_to_slot(v))),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    fn new_instance(&mut self, class: &str) -> Result<ObjectId, String> {
+        let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
+        let cls = self.emu.vm.class(internal);
+        let id = self.emu.vm.new_object(cls);
+        Ok(self.pin(id))
+    }
+    fn iget_int(&mut self, obj: ObjectId, field: &str) -> Result<i32, String> {
+        Ok(self.emu.vm.heap.get(obj).and_then(|o| o.fields.get(field)).map(|v| v.as_i32()).unwrap_or(0))
+    }
+    fn iput_int(&mut self, obj: ObjectId, field: &str, value: i32) -> Result<(), String> {
+        self.emu.vm.heap.get_mut(obj).ok_or("no object")?.fields.insert(field.into(), Value::Int(value));
+        Ok(())
+    }
     fn new_byte_array(&mut self, len: i32) -> Result<ObjectId, String> {
         let id = self.emu.vm.new_bytes(&vec![0u8; len.max(0) as usize]);
         Ok(self.pin(id))

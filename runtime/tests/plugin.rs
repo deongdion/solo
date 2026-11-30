@@ -76,6 +76,15 @@ fn run(arch: Arch) {
         .run_dex_static(&dex, "Lplugin/Orchestrator;", "digest", &[Value::Object(data)])
         .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
     assert_eq!(digest.unwrap().as_i64(), expected);
+
+    // collect(byte[]): allocates a dex-defined Accumulator, calls its instance methods and reads
+    // its field. Exercises new-instance, invoke-direct <init>, invoke-virtual and iget/iput.
+    let data = emu.vm.new_bytes(&[1, 2, 3]);
+    emu.vm.pin(data);
+    let collect = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "collect", &[Value::Object(data)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(collect.unwrap().as_i32(), 6003); // 1000 + 2001 + 3002
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

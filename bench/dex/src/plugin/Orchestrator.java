@@ -20,6 +20,28 @@ public class Orchestrator {
         return a + b;
     }
 
+    // A dex-defined helper object the plugin instantiates and mutates: exercises new-instance, an
+    // invoke-direct to a dex <init>, invoke-virtual to dex instance methods, and iget/iput fields.
+    static final class Accumulator {
+        int sum;
+
+        void add(int x) {
+            sum += x;
+        }
+
+        int get() {
+            return sum;
+        }
+    }
+
+    public static int collect(byte[] data) {
+        Accumulator acc = new Accumulator();
+        for (int i = 0; i < data.length; i++) {
+            acc.add(doCommand(data[i] & 0xff, i));
+        }
+        return acc.get();
+    }
+
     // A 64-bit rolling hash over the native results: exercises long registers, long arithmetic,
     // int-to-long widening of the native's int result, and a wide return.
     public static long digest(byte[] data) {

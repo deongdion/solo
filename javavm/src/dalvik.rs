@@ -78,15 +78,22 @@ impl Slot {
 /// framework) and create or access heap objects. The emulator implements this over its VM and JNI
 /// layer; a test can implement it over a bare `Vm`.
 pub trait Runtime {
-    /// Call a method the dex does not define with code, by its class descriptor, name and JVM
-    /// method descriptor (e.g. `([B)[B`). Returns the result (None for void).
+    /// Call a static method the dex does not define with code, by its class descriptor, name and
+    /// JVM method descriptor (e.g. `([B)[B`). Returns the result (None for void).
     fn invoke(&mut self, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, String>;
+    /// Call an instance method the dex does not define with code (a superclass or framework
+    /// method, such as `Object.<init>`) on `this`. `args` excludes the receiver.
+    fn invoke_instance(&mut self, this: ObjectId, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, String>;
+    fn new_instance(&mut self, class: &str) -> std::result::Result<ObjectId, String>;
     fn new_byte_array(&mut self, len: i32) -> std::result::Result<ObjectId, String>;
     fn array_length(&mut self, array: ObjectId) -> std::result::Result<i32, String>;
     /// `byte[]` element, sign-extended to i32 (as `aget-byte`).
     fn aget_byte(&mut self, array: ObjectId, index: i32) -> std::result::Result<i32, String>;
     fn aput_byte(&mut self, array: ObjectId, index: i32, value: i32) -> std::result::Result<(), String>;
     fn new_string(&mut self, text: &str) -> std::result::Result<ObjectId, String>;
+    /// An `int` instance field by name.
+    fn iget_int(&mut self, obj: ObjectId, field: &str) -> std::result::Result<i32, String>;
+    fn iput_int(&mut self, obj: ObjectId, field: &str, value: i32) -> std::result::Result<(), String>;
 }
 
 /// Runs dex methods from one dex against a runtime for everything the dex does not define itself.
@@ -294,8 +301,33 @@ impl<'a> Interpreter<'a> {
                     self.rt.aput_byte(array, index, value).map_err(DalvikError::Runtime)?;
                     pc += 2;
                 }
-                0x70 | 0x71 => {
-                    // invoke-direct / invoke-static {regs}, meth@BBBB (35c)
+                0x22 => {
+                    // new-instance vAA, type@BBBB
+                    let class = self.dex.type_name(insns[pc + 1] as u32)?.to_string();
+                    let id = self.rt.new_instance(&class).map_err(DalvikError::Runtime)?;
+                    set(&mut regs, aa, Slot::Obj(Some(id)))?;
+                    pc += 2;
+                }
+                0x52 => {
+                    // iget vA, vB, field@CCCC (int)
+                    let obj = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("iget on null".into()))?;
+                    let (_, field, _) = self.dex.field_ref(insns[pc + 1] as u32)?;
+                    let field = field.to_string();
+                    let v = self.rt.iget_int(obj, &field).map_err(DalvikError::Runtime)?;
+                    set(&mut regs, a_nib, Slot::Int(v))?;
+                    pc += 2;
+                }
+                0x59 => {
+                    // iput vA, vB, field@CCCC (int)
+                    let v = geti(&regs, a_nib)?;
+                    let obj = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("iput on null".into()))?;
+                    let (_, field, _) = self.dex.field_ref(insns[pc + 1] as u32)?;
+                    let field = field.to_string();
+                    self.rt.iput_int(obj, &field, v).map_err(DalvikError::Runtime)?;
+                    pc += 2;
+                }
+                0x6e..=0x72 => {
+                    // invoke-virtual/super/direct/static/interface {regs}, meth@BBBB (35c)
                     let count = (unit >> 12) & 0xf;
                     let method = insns[pc + 1] as u32;
                     let regs_unit = insns[pc + 2];
@@ -307,7 +339,7 @@ impl<'a> Interpreter<'a> {
                         a_nib,
                     ];
                     let args: Vec<Slot> = arg_regs.iter().take(count as usize).map(|&r| get(&regs, r)).collect::<Result<_>>()?;
-                    result = self.invoke(method, &args)?;
+                    result = self.invoke(method, &args, op == 0x71)?;
                     pc += 3;
                 }
                 0x31 => {
@@ -380,7 +412,7 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn invoke(&mut self, method_index: u32, args: &[Slot]) -> Result<Option<Slot>> {
+    fn invoke(&mut self, method_index: u32, args: &[Slot], is_static: bool) -> Result<Option<Slot>> {
         let (class, name, _) = self.dex.method_ref(method_index)?;
         let (class, name) = (class.to_string(), name.to_string());
         let defined = self
@@ -391,14 +423,22 @@ impl<'a> Interpreter<'a> {
             .flat_map(|c| c.direct_methods.iter().chain(&c.virtual_methods))
             .find(|m| m.id == method_index)
             .cloned();
+        // A method the dex defines with code runs here, receiver (if any) already in args[0].
         if let Some(m) = &defined
             && m.access & ACC_NATIVE == 0
             && let Some(code) = &m.code
         {
             return self.run(code, args);
         }
+        // Otherwise out to the runtime: native and static through `invoke`, an instance method on
+        // a superclass or framework class (e.g. Object.<init>) through `invoke_instance`.
         let descriptor = self.descriptor(self.dex.method_ref(method_index)?.2)?;
-        self.rt.invoke(&class, &name, &descriptor, args).map_err(DalvikError::Runtime)
+        if is_static {
+            self.rt.invoke(&class, &name, &descriptor, args).map_err(DalvikError::Runtime)
+        } else {
+            let this = args.first().and_then(|s| s.obj(0).ok().flatten()).ok_or_else(|| DalvikError::Runtime(format!("instance call {class}.{name} with no receiver")))?;
+            self.rt.invoke_instance(this, &class, &name, &descriptor, &args[1..]).map_err(DalvikError::Runtime)
+        }
     }
 
     /// The JVM method descriptor for a prototype, e.g. `(II)I` or `([B)[B`, from the dex type pool.
@@ -513,6 +553,24 @@ mod tests {
                 _ => Err(format!("unexpected {class}.{name}")),
             }
         }
+        fn invoke_instance(&mut self, _: ObjectId, class: &str, name: &str, _: &str, _: &[Slot]) -> std::result::Result<Option<Slot>, String> {
+            match (class, name) {
+                ("Ljava/lang/Object;", "<init>") => Ok(None), // no-op base constructor
+                _ => Err(format!("unexpected instance {class}.{name}")),
+            }
+        }
+        fn new_instance(&mut self, class: &str) -> std::result::Result<ObjectId, String> {
+            let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
+            let c = self.vm.class(internal);
+            Ok(self.vm.new_object(c))
+        }
+        fn iget_int(&mut self, obj: ObjectId, field: &str) -> std::result::Result<i32, String> {
+            Ok(self.vm.heap.get(obj).and_then(|o| o.fields.get(field)).map(|v| v.as_i32()).unwrap_or(0))
+        }
+        fn iput_int(&mut self, obj: ObjectId, field: &str, value: i32) -> std::result::Result<(), String> {
+            self.vm.heap.get_mut(obj).ok_or("no object")?.fields.insert(field.into(), crate::Value::Int(value));
+            Ok(())
+        }
         fn new_byte_array(&mut self, len: i32) -> std::result::Result<ObjectId, String> {
             Ok(self.vm.new_bytes(&vec![0u8; len.max(0) as usize]))
         }
@@ -578,6 +636,20 @@ mod tests {
         let r = interp.call_static("Lplugin/Orchestrator;", "sign", &[Slot::Int(5)]).unwrap();
         assert!(matches!(r, Some(Slot::Int(v)) if v == expected));
         assert_eq!(expected, 31964946);
+    }
+
+    #[test]
+    fn runs_object_and_fields() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let data = rt.vm.new_bytes(&[1, 2, 3]);
+        rt.vm.pin(data);
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        // collect allocates an Accumulator, calls add() for each native result, returns get().
+        let r = interp.call_static("Lplugin/Orchestrator;", "collect", &[Slot::Obj(Some(data))]).unwrap();
+        assert!(matches!(r, Some(Slot::Int(6003))), "got {r:?}"); // 1000 + 2001 + 3002
     }
 
     #[test]
