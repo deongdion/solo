@@ -426,7 +426,10 @@ impl Kernel {
                 ok(0)
             }
             Sys::SetRobustList | Sys::SchedYield | Sys::Setpriority | Sys::Msync
-            | Sys::Fsync | Sys::Setrlimit => ok(0),
+            | Sys::Fsync | Sys::Setrlimit
+            // No real page pinning in the emulator; the lock/unlock calls a library makes to keep
+            // key material resident (SQLCipher's `mlock`) succeed as on a device, as unidbg stubs.
+            | Sys::Mlock | Sys::Munlock | Sys::Mlockall | Sys::Munlockall => ok(0),
             Sys::Getpriority => ok(20),
             Sys::Umask => ok(0o022),
             Sys::Madvise => ok(0),
