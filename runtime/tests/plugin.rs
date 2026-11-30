@@ -107,6 +107,13 @@ fn run(arch: Arch) {
         .object()
         .expect("object");
     assert_eq!(emu.vm.string(reversed).as_deref(), Some("321cba"));
+
+    // withBase(7): base is a config constant set in <clinit> (1000), calls a counter bumped at run
+    // time. Exercises class init, sget and sput. 1000 + doCommand(7,0) + calls(=1) = 8001.
+    let with_base = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "withBase", &[Value::Int(7)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(with_base.unwrap().as_i32(), 8001);
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

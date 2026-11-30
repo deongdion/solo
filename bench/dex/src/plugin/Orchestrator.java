@@ -6,6 +6,16 @@ package plugin;
 public class Orchestrator {
     public static native int doCommand(int cmd, int arg);
 
+    // A config constant set in <clinit> (non-final, so reads are real sget, not inlined) and a
+    // counter mutated at run time: exercises class initialization, sget and sput.
+    static int base = 1000;
+    static int calls;
+
+    public static int withBase(int n) {
+        calls = calls + 1;
+        return base + doCommand(n, 0) + calls;
+    }
+
     // Pure bytecode: a loop, arithmetic and native calls whose results are combined.
     public static int sign(int seed) {
         int acc = 0;

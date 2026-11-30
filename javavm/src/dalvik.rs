@@ -8,8 +8,12 @@
 //! (4/16/32/high16), move(/from16)/move-result(-object), the int arithmetic families (binop 23x,
 //! /2addr, /lit8, /lit16 incl. rsub), the int-to-byte/char/short conversions, if-test/if-testz/
 //! goto, invoke-static/direct, array-length, new-array and aget-byte/aput-byte for `byte[]`,
-//! const-string, return(-object/-void). Wide (64-bit) values, object arrays, field and
-//! new-instance opcodes are not yet handled; an unsupported opcode stops with an error naming it.
+//! const-string, return(-object/-void). Wide (64-bit) values, cmp-long and the long arithmetic
+//! families, new-instance/invoke-virtual/iget/iput for objects, and sget/sput with an automatic
+//! `<clinit>` are handled too. Object arrays and the float/double opcodes are not yet; an
+//! unsupported opcode stops with an error naming it.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::dex::{Dex, DexError, Proto, ACC_NATIVE};
 use crate::ObjectId;
@@ -101,11 +105,46 @@ pub struct Interpreter<'a> {
     dex: &'a Dex,
     rt: &'a mut dyn Runtime,
     budget: u64,
+    /// Static fields of dex-defined classes, keyed `"class#field"`; persists across the calls of
+    /// one run. The VM has no storage for a dex class's statics, so the interpreter holds them.
+    statics: HashMap<String, Slot>,
+    /// Classes whose `<clinit>` has run (or is running), so each initializes at most once.
+    initialized: HashSet<String>,
 }
 
 impl<'a> Interpreter<'a> {
     pub fn new(dex: &'a Dex, rt: &'a mut dyn Runtime) -> Interpreter<'a> {
-        Interpreter { dex, rt, budget: 100_000_000 }
+        Interpreter { dex, rt, budget: 100_000_000, statics: HashMap::new(), initialized: HashSet::new() }
+    }
+
+    /// Runs a class's `<clinit>` the first time the class is used, so its static fields are set
+    /// before any `sget`. Marks the class first, so a `<clinit>` that uses its own class does not
+    /// recurse. A class the dex does not define (a framework class) needs no dex initializer.
+    fn ensure_init(&mut self, class: &str) -> Result<()> {
+        if self.initialized.contains(class) {
+            return Ok(());
+        }
+        self.initialized.insert(class.to_string());
+        let clinit = self
+            .dex
+            .classes()
+            .iter()
+            .filter(|c| self.dex.type_name(c.class_type).map(|t| t == class).unwrap_or(false))
+            .flat_map(|c| c.direct_methods.iter())
+            .find(|m| self.dex.method_ref(m.id).map(|(_, n, _)| n == "<clinit>").unwrap_or(false))
+            .and_then(|m| m.code.clone());
+        if let Some(code) = clinit {
+            self.run(&code, &[])?;
+        }
+        Ok(())
+    }
+
+    fn static_default(type_name: &str) -> Slot {
+        match type_name.chars().next() {
+            Some('L') | Some('[') => Slot::Obj(None),
+            Some('J') => Slot::Wide(0),
+            _ => Slot::Int(0),
+        }
     }
 
     /// Calls a static method defined in the dex by class descriptor and name. Must have code.
@@ -119,6 +158,7 @@ impl<'a> Interpreter<'a> {
             .find(|m| self.dex.method_ref(m.id).map(|(_, n, _)| n == name).unwrap_or(false))
             .ok_or_else(|| DalvikError::Runtime(format!("no dex method {class}.{name}")))?;
         let code = method.code.clone().ok_or_else(|| DalvikError::Runtime(format!("{class}.{name} has no code")))?;
+        self.ensure_init(class)?;
         self.run(&code, args)
     }
 
@@ -304,6 +344,7 @@ impl<'a> Interpreter<'a> {
                 0x22 => {
                     // new-instance vAA, type@BBBB
                     let class = self.dex.type_name(insns[pc + 1] as u32)?.to_string();
+                    self.ensure_init(&class)?;
                     let id = self.rt.new_instance(&class).map_err(DalvikError::Runtime)?;
                     set(&mut regs, aa, Slot::Obj(Some(id)))?;
                     pc += 2;
@@ -324,6 +365,28 @@ impl<'a> Interpreter<'a> {
                     let (_, field, _) = self.dex.field_ref(insns[pc + 1] as u32)?;
                     let field = field.to_string();
                     self.rt.iput_int(obj, &field, v).map_err(DalvikError::Runtime)?;
+                    pc += 2;
+                }
+                0x60..=0x66 => {
+                    // sget / sget-wide / sget-object / -boolean / -byte / -char / -short (21c)
+                    let (class, field, ty) = self.dex.field_ref(insns[pc + 1] as u32)?;
+                    let (key, ty, class) = (format!("{class}#{field}"), ty.to_string(), class.to_string());
+                    self.ensure_init(&class)?;
+                    let value = self.statics.get(&key).copied().unwrap_or_else(|| Self::static_default(&ty));
+                    if op == 0x61 {
+                        setw(&mut regs, aa, value.wide(aa)?)?;
+                    } else {
+                        set(&mut regs, aa, value)?;
+                    }
+                    pc += 2;
+                }
+                0x67..=0x6d => {
+                    // sput / sput-wide / sput-object / -boolean / -byte / -char / -short (21c)
+                    let (class, field, _) = self.dex.field_ref(insns[pc + 1] as u32)?;
+                    let (key, class) = (format!("{class}#{field}"), class.to_string());
+                    self.ensure_init(&class)?;
+                    let value = if op == 0x68 { Slot::Wide(getw(&regs, aa)?) } else { get(&regs, aa)? };
+                    self.statics.insert(key, value);
                     pc += 2;
                 }
                 0x6e..=0x72 => {
@@ -428,7 +491,9 @@ impl<'a> Interpreter<'a> {
             && m.access & ACC_NATIVE == 0
             && let Some(code) = &m.code
         {
-            return self.run(code, args);
+            let code = code.clone();
+            self.ensure_init(&class)?;
+            return self.run(&code, args);
         }
         // Otherwise out to the runtime: native and static through `invoke`, an instance method on
         // a superclass or framework class (e.g. Object.<init>) through `invoke_instance`.
@@ -636,6 +701,18 @@ mod tests {
         let r = interp.call_static("Lplugin/Orchestrator;", "sign", &[Slot::Int(5)]).unwrap();
         assert!(matches!(r, Some(Slot::Int(v)) if v == expected));
         assert_eq!(expected, 31964946);
+    }
+
+    #[test]
+    fn runs_static_fields_and_clinit() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        // base is set in <clinit> (1000), calls bumped in the method; doCommand(7,0) = 7000.
+        let r = interp.call_static("Lplugin/Orchestrator;", "withBase", &[Slot::Int(7)]).unwrap();
+        assert!(matches!(r, Some(Slot::Int(8001))), "got {r:?}"); // 1000 + 7000 + 1
     }
 
     #[test]
