@@ -63,9 +63,38 @@ fn main() {
         // gap: every unanswered callback is recorded and returns zero, then listed in the summary.
         emu.vm.policy = javavm::UnhandledPolicy::Zero;
     }
+    // PROBE_TRACE_CODE keeps a ring of the last instructions and prints them if load/init stops
+    // abnormally: the way to see which frame in the target led into an abort. Slower (the run loop
+    // single-steps while a trace is live), so it is off by default.
+    let trace_code = std::env::var("PROBE_TRACE_CODE").is_ok();
+    if trace_code {
+        emu.start_trace(runtime::TraceConfig { capacity: 20000, registers: true, ..Default::default() });
+    }
+    // PROBE_COUNT=0xADDR counts how many times one PC executes over the whole run (no ring): used to
+    // tell a genuine resource exhaustion from a leak (e.g. how many times pthread_key_create runs).
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    if let Ok(pc) = std::env::var("PROBE_COUNT") {
+        let pc = u64::from_str_radix(pc.trim_start_matches("0x"), 16).expect("hex PC");
+        let c = counter.clone();
+        emu.start_trace(runtime::TraceConfig {
+            ranges: vec![(pc, pc + 4)],
+            capacity: 0,
+            registers: false,
+            sink: Some(std::sync::Arc::new(move |_: &_| { c.fetch_add(1, std::sync::atomic::Ordering::Relaxed); })),
+        });
+    }
     match emu.load_and_init(&name) {
         Ok((m, ver)) => println!("loaded module {m}, JNI_OnLoad version {ver:?}"),
-        Err(e) => println!("load/init stopped: {e}"),
+        Err(e) => {
+            println!("load/init stopped: {e}");
+            if let Some(trace) = emu.stop_trace() {
+                let tail: Vec<_> = trace.ring.iter().rev().take(20000).collect();
+                println!("-- last {} instructions (newest first) --", tail.len());
+                for e in tail {
+                    println!("{}", emu.format_executed(e));
+                }
+            }
+        }
     }
 
     // Execution-level probe: drive a known exported static native so the real logic runs (where
@@ -111,5 +140,8 @@ fn main() {
         }
     }
 
+    if std::env::var("PROBE_COUNT").is_ok() {
+        println!("PROBE_COUNT: {}", counter.load(std::sync::atomic::Ordering::Relaxed));
+    }
     print!("{}", emu.summary());
 }

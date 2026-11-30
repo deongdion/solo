@@ -139,3 +139,29 @@ fn crash_report_arm32() {
     assert!(matches!(crash.kind, runtime::StopKind::Fault { address: 0x10, write: false }));
     assert!(crash.precise_pc && crash.pc.contains("(strlen+"), "{}", crash.pc);
 }
+
+/// pthread_key_create on fresh bionic must succeed (return 0) and hand out a low key index: the
+/// key table lives in libc's .bss, so a loader that leaves .bss non-zero makes every slot look
+/// in-use and the call return EAGAIN. (Agora's libaosl aborts its init on a non-zero return.)
+fn pthread_key_create_succeeds(arch: Arch) {
+    let Some(mut emu) = emulator(arch) else {
+        eprintln!("sdk23 libraries not present; skipped");
+        return;
+    };
+    let libc = emu.load("libc.so").unwrap();
+    let create = emu.symbol(libc, "pthread_key_create").unwrap();
+    let scratch = emu.call(emu.symbol(libc, "malloc").unwrap(), &[16]).unwrap();
+    // pthread_key_create(&key, NULL) -> 0 on success.
+    let rc = emu.call(create, &[scratch, 0]).unwrap();
+    assert_eq!(rc, 0, "pthread_key_create returned {rc} (EAGAIN=11 means the key .bss was not zeroed)");
+}
+
+#[test]
+fn pthread_key_create_succeeds_arm64() {
+    pthread_key_create_succeeds(Arch::Arm64);
+}
+
+#[test]
+fn pthread_key_create_succeeds_arm32() {
+    pthread_key_create_succeeds(Arch::Arm32);
+}
