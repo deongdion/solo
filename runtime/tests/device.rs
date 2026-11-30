@@ -207,3 +207,68 @@ fn arm32_executable_is_the_32_bit_zygote() {
     let Some((emu, _)) = emulator(Arch::Arm32) else { return };
     assert_eq!(emu.kernel.config.executable, "/system/bin/app_process");
 }
+
+/// /proc/self/auxv is present and well-formed (a CPU-feature probe opens it when getauxval is
+/// unavailable): its first entry is AT_PAGESZ (type 6) with the page size, in the word size of the
+/// architecture. refresh_proc adds it on any /proc open, so no device profile is needed.
+fn auxv_present(arch: Arch) {
+    let Some((mut emu, libc)) = emulator(arch) else { return };
+    let is64 = arch == Arch::Arm64;
+    let word = if is64 { 8 } else { 4 };
+    let malloc = emu.symbol(libc, "malloc").unwrap();
+    let path = emu.call(malloc, &[64]).unwrap();
+    let buf = emu.call(malloc, &[256]).unwrap();
+    let mut bytes = b"/proc/self/auxv".to_vec();
+    bytes.push(0);
+    emu.cpu.memory_mut().write(path, &bytes).unwrap();
+    let fd = emu.call(emu.symbol(libc, "open").unwrap(), &[path, 0]).unwrap();
+    assert!(fd < 0x8000_0000, "auxv open failed: {fd:#x}");
+    let n = emu.call(emu.symbol(libc, "read").unwrap(), &[fd, buf, 256]).unwrap();
+    assert!(n >= (word * 4) as u64, "auxv too short: {n}");
+    let raw = emu.cpu.memory().read_vec(buf, n as usize).unwrap();
+    let read_word = |i: usize| if is64 {
+        u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap())
+    } else {
+        u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()) as u64
+    };
+    assert_eq!(read_word(0), 6, "first auxv entry is AT_PAGESZ"); // AT_PAGESZ
+    assert_eq!(read_word(1), 4096, "page size");
+}
+
+#[test]
+fn proc_self_auxv_is_present_arm64() {
+    auxv_present(Arch::Arm64);
+}
+
+#[test]
+fn proc_self_auxv_is_present_arm32() {
+    auxv_present(Arch::Arm32);
+}
+
+/// /dev/pmsg0 is present and accepts writes (liblog's crash/event sink); it discards them and
+/// reports the full length written, as /dev/null does.
+fn pmsg0_sink(arch: Arch) {
+    let Some((mut emu, libc)) = emulator(arch) else { return };
+    let malloc = emu.symbol(libc, "malloc").unwrap();
+    let path = emu.call(malloc, &[64]).unwrap();
+    let data = emu.call(malloc, &[64]).unwrap();
+    let mut bytes = b"/dev/pmsg0".to_vec();
+    bytes.push(0);
+    emu.cpu.memory_mut().write(path, &bytes).unwrap();
+    emu.cpu.memory_mut().write(data, b"log record").unwrap();
+    // open(path, O_WRONLY) then write 10 bytes -> 10.
+    let fd = emu.call(emu.symbol(libc, "open").unwrap(), &[path, 1]).unwrap();
+    assert!(fd < 0x8000_0000, "pmsg0 open failed: {fd:#x}");
+    let n = emu.call(emu.symbol(libc, "write").unwrap(), &[fd, data, 10]).unwrap();
+    assert_eq!(n, 10, "pmsg0 write should report the full length");
+}
+
+#[test]
+fn dev_pmsg0_is_a_sink_arm64() {
+    pmsg0_sink(Arch::Arm64);
+}
+
+#[test]
+fn dev_pmsg0_is_a_sink_arm32() {
+    pmsg0_sink(Arch::Arm32);
+}

@@ -960,6 +960,9 @@ impl Kernel {
         }
         let target = match path.as_str() {
             "/dev/null" => Some(Target::Null),
+            // The pstore/persistent-ram log device liblog writes crash and event records to; present
+            // and writable on every device. A discard sink (writes succeed, go nowhere), as unidbg.
+            "/dev/pmsg0" => Some(Target::Null),
             "/dev/urandom" | "/dev/random" => Some(Target::Random),
             _ => match self.vfs.lookup(&path) {
                 Some(Node::Directory) => {
@@ -1305,6 +1308,53 @@ Uid:	{uid}	{uid}	{uid}	{uid}
         );
         self.vfs.add_file("/proc/self/status", status.clone().into_bytes());
         self.vfs.add_file(&format!("/proc/{pid}/status"), status.into_bytes());
+        let auxv = self.proc_auxv(memory.address_bits() > 32);
+        self.vfs.add_file("/proc/self/auxv", auxv.clone());
+        self.vfs.add_file(&format!("/proc/{pid}/auxv"), auxv);
+    }
+
+    /// The process's auxiliary vector, as `/proc/self/auxv`. Native code (e.g. ML Kit) opens it to
+    /// read CPU features when `getauxval` is unavailable; a real process always has it. The scalar
+    /// entries a feature probe reads, with `AT_HWCAP` the standard Cortex-A53/A57 set this device
+    /// reports (fp, asimd, evtstrm, aes, pmull, sha1, sha2, crc32) and the 32-bit crypto bits in
+    /// `AT_HWCAP2`. Pointer-valued entries (AT_RANDOM, AT_PHDR) are omitted: a file cannot hand back
+    /// a live guest address, and nothing reads them from here (bionic takes them from the stack).
+    fn proc_auxv(&self, is64: bool) -> Vec<u8> {
+        const AT_NULL: u64 = 0;
+        const AT_PAGESZ: u64 = 6;
+        const AT_HWCAP: u64 = 16;
+        const AT_CLKTCK: u64 = 17;
+        const AT_HWCAP2: u64 = 26;
+        const AT_UID: u64 = 11;
+        const AT_EUID: u64 = 12;
+        const AT_GID: u64 = 13;
+        const AT_EGID: u64 = 14;
+        const AT_SECURE: u64 = 23;
+        let (hwcap, hwcap2) = if is64 { (0xff, 0) } else { (0x001f_b8d7, 0x1f) };
+        let uid = self.config.uid as u64;
+        let entries = [
+            (AT_PAGESZ, machine::PAGE_SIZE),
+            (AT_CLKTCK, 100),
+            (AT_HWCAP, hwcap),
+            (AT_HWCAP2, hwcap2),
+            (AT_UID, uid),
+            (AT_EUID, uid),
+            (AT_GID, uid),
+            (AT_EGID, uid),
+            (AT_SECURE, 0),
+            (AT_NULL, 0),
+        ];
+        let mut out = Vec::with_capacity(entries.len() * 16);
+        for (kind, value) in entries {
+            if is64 {
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&value.to_le_bytes());
+            } else {
+                out.extend_from_slice(&(kind as u32).to_le_bytes());
+                out.extend_from_slice(&(value as u32).to_le_bytes());
+            }
+        }
+        out
     }
 
     pub fn brk_base(&self) -> u64 {
