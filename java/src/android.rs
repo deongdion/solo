@@ -13,6 +13,21 @@ use crate::lang::new_string;
 #[derive(Clone)]
 struct Uuid(u128);
 
+/// An `android.content.pm.Signature`'s raw certificate bytes, as host data. The emulator is not the
+/// app's real signer, so the bytes are a stable synthetic placeholder: an app that hashes its own
+/// signature to self-verify gets a consistent (but not its production) value, exactly as a
+/// re-signed build would — which is the honest answer, not a forged match.
+#[derive(Clone)]
+struct Signature(Vec<u8>);
+
+/// The synthetic signing certificate the `PackageManager` reports (a fixed, obviously-placeholder
+/// DER-shaped blob; never a real certificate).
+fn synthetic_signature() -> Vec<u8> {
+    // A short, stable, clearly-fake byte string. Not a valid X.509 cert: code that merely reads the
+    // bytes and hashes them works; code that parses the cert will see it is not genuine.
+    b"solo-emulator-placeholder-signing-cert-v1".to_vec()
+}
+
 /// A device property, or a neutral default when no profile is installed.
 fn prop<'a>(vm: &'a Vm, key: &str) -> Option<&'a str> {
     vm.device_properties.get(key).map(String::as_str)
@@ -146,6 +161,19 @@ pub(crate) fn instance(vm: &mut Vm, call: &Call, this: javavm::ObjectId, key: &s
             _ => None,
         });
     }
+    // Signature is likewise identified by its bytes: an app reads them to self-verify its signer.
+    if let Some(bytes) = vm.host_data::<Signature>(this).map(|s| s.0.clone()) {
+        return Ok(match key {
+            "toByteArray()[B" => Some(Value::Object(vm.new_bytes(&bytes))),
+            "toString()Ljava/lang/String;" | "toCharsString()Ljava/lang/String;" => {
+                let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                Some(new_string(vm, &hex))
+            }
+            // Arrays.hashCode(byte[]): 31*h + element, element the signed byte widened to int.
+            "hashCode()I" => Some(Value::Int(bytes.iter().fold(1i32, |h, &b| h.wrapping_mul(31).wrapping_add(b as i8 as i32)))),
+            _ => None,
+        });
+    }
     let text = |vm: &Vm, i: usize| call.args.get(i).and_then(|v| v.object()).and_then(|o| vm.string(o));
     Ok(match key {
         // Context: hand back live manager/resolver objects and deny runtime permissions (a real
@@ -193,6 +221,14 @@ pub(crate) fn instance(vm: &mut Vm, call: &Call, this: javavm::ObjectId, key: &s
         "getPackageCodePath()Ljava/lang/String;" | "getPackageResourcePath()Ljava/lang/String;" => {
             let pkg = vm.app_data_dir.rsplit('/').next().unwrap_or("com.example.app").to_string();
             Some(new_string(vm, &format!("/data/app/{pkg}-1/base.apk")))
+        }
+        // PackageManager.getPackageInfo(name, flags): a self-integrity check reads the returned
+        // PackageInfo for its version and, under GET_SIGNATURES, its signing certificate. Answer with
+        // the queried package (the app's own when it asks for itself) and a synthetic signature; the
+        // field reads resolve through the object's stored fields, so no field handler is needed.
+        "getPackageInfo(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;" => {
+            let pkg = text(vm, 0).filter(|s| !s.is_empty()).unwrap_or_else(|| vm.app_data_dir.rsplit('/').next().unwrap_or("com.example.app").to_string());
+            Some(package_info(vm, &pkg))
         }
         "checkSelfPermission(Ljava/lang/String;)I"
         | "checkCallingOrSelfPermission(Ljava/lang/String;)I"
@@ -242,6 +278,35 @@ fn plain(vm: &mut Vm, class: &str) -> Value {
 /// The ActivityThread singleton with the system Context stored in the private fields framework code
 /// reads by reflection. The field read falls back to an object's stored fields, so no field handler
 /// is needed.
+/// A `PackageInfo` for `pkg`, with the fields a self-integrity check reads: packageName,
+/// versionName/versionCode, a one-element `Signature[]` carrying the synthetic certificate, and an
+/// `ApplicationInfo`. Values live in the object's field map, where the generic field-read path finds
+/// them. The version is a neutral default (we do not parse the app's real manifest).
+fn package_info(vm: &mut Vm, pkg: &str) -> Value {
+    let info_class = vm.class("android/content/pm/PackageInfo");
+    let info = vm.new_object(info_class);
+    let name = new_string(vm, pkg);
+    let version_name = new_string(vm, "1.0");
+    let sig = vm.new_host_object("android/content/pm/Signature", Box::new(Signature(synthetic_signature())));
+    let signatures = vm.new_array(Array::Object(vec![Some(sig)]), Some("android/content/pm/Signature"));
+    let app_info_class = vm.class("android/content/pm/ApplicationInfo");
+    let app_info = vm.new_object(app_info_class);
+    if let Some(o) = vm.heap.get_mut(app_info) {
+        o.fields.insert("packageName".into(), name);
+        o.fields.insert("uid".into(), Value::Int(10000));
+    }
+    if let Some(o) = vm.heap.get_mut(info) {
+        o.fields.insert("packageName".into(), name);
+        o.fields.insert("versionName".into(), version_name);
+        o.fields.insert("versionCode".into(), Value::Int(1));
+        o.fields.insert("signatures".into(), Value::Object(signatures));
+        o.fields.insert("applicationInfo".into(), Value::Object(app_info));
+        o.fields.insert("firstInstallTime".into(), Value::Long(1_420_070_400_000));
+        o.fields.insert("lastUpdateTime".into(), Value::Long(1_420_070_400_000));
+    }
+    Value::Object(info)
+}
+
 fn current_activity_thread(vm: &mut Vm) -> Value {
     let thread_class = vm.class("android/app/ActivityThread");
     let thread = vm.new_object(thread_class);

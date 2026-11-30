@@ -205,3 +205,32 @@ fn unknown_methods_stay_unhandled() {
     let error = vm.invoke(CallKind::Virtual, &method, s.object(), &[Value::Int(0)]).unwrap_err();
     assert_eq!(error.to_string(), "unhandled JNI callback: java/lang/String->codePointAt(I)I");
 }
+
+#[test]
+fn get_package_info_carries_version_and_signature() {
+    use javavm::{Array, Data};
+    let mut vm = vm();
+    // Context -> PackageManager -> PackageInfo for the app's own package.
+    let app = call(&mut vm, CallKind::Static, "android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", None, &[]);
+    let pm = call(&mut vm, CallKind::Virtual, "android/content/Context", "getPackageManager", "()Landroid/content/pm/PackageManager;", app.object(), &[]);
+    let pkg = string(&mut vm, "com.example.app");
+    // GET_SIGNATURES = 64
+    let info = call(&mut vm, CallKind::Virtual, "android/content/pm/PackageManager", "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;", pm.object(), &[pkg, Value::Int(64)]);
+    let info = info.object().expect("PackageInfo object");
+    let fields = &vm.heap.get(info).expect("info on heap").fields;
+    assert_eq!(fields.get("versionCode").copied(), Some(Value::Int(1)));
+    assert_eq!(text(&vm, fields.get("versionName").copied().unwrap()), "1.0");
+    assert_eq!(text(&vm, fields.get("packageName").copied().unwrap()), "com.example.app");
+    // signatures[0].toByteArray() is the synthetic certificate.
+    let sigs = fields.get("signatures").and_then(|v| v.object()).expect("signatures array");
+    let sig0 = match &vm.heap.get(sigs).unwrap().data {
+        Data::Array(Array::Object(v)) => v[0].expect("signature element"),
+        _ => panic!("signatures is not an object array"),
+    };
+    let bytes = call(&mut vm, CallKind::Virtual, "android/content/pm/Signature", "toByteArray", "()[B", Some(sig0), &[]);
+    let raw = vm.bytes(bytes.object().unwrap()).unwrap();
+    assert_eq!(raw, b"solo-emulator-placeholder-signing-cert-v1");
+    // A second query is independent (a fresh PackageInfo), not an aliased singleton.
+    let info2 = call(&mut vm, CallKind::Virtual, "android/content/pm/PackageManager", "getPackageInfo", "(Ljava/lang/String;I)Landroid/content/pm/PackageInfo;", pm.object(), &[pkg, Value::Int(64)]);
+    assert_ne!(info2.object(), Some(info));
+}
