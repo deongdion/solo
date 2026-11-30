@@ -122,6 +122,62 @@ fn run(arch: Arch) {
     assert_eq!(ok.unwrap().as_i32(), 5000);
     let caught = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "guarded", &[Value::Int(-1)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
     assert_eq!(caught.unwrap().as_i32(), -1);
+
+    // widen(byte[]): an int[] result (new-array [I, aput-int, aget-byte), full 32-bit values kept.
+    let data = emu.vm.new_bytes(&[1, 2, 3]);
+    emu.vm.pin(data);
+    let widen = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "widen", &[Value::Object(data)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()))
+        .expect("int[] result")
+        .object()
+        .expect("object");
+    let ints = match emu.vm.array(widen) {
+        Some(runtime::javavm::Array::Int(v)) => v.clone(),
+        other => panic!("not an int[]: {other:?}"),
+    };
+    assert_eq!(ints, vec![1000, 2001, 3002]);
+
+    // names(3): a String[] (new-array of a reference type, aput-object), each built from a native.
+    let names = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "names", &[Value::Int(3)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()))
+        .expect("String[] result")
+        .object()
+        .expect("object");
+    let elements = match emu.vm.array(names) {
+        Some(runtime::javavm::Array::Object(v)) => v.clone(),
+        other => panic!("not an object[]: {other:?}"),
+    };
+    let texts: Vec<String> = elements.iter().map(|&e| emu.vm.string(e.expect("element")).expect("string")).collect();
+    assert_eq!(texts, ["cmd-0", "cmd-1000", "cmd-2000"]);
+
+    // boxed(byte[], tag): a dex object with a wide field (iget/iput-wide) and a reference field
+    // (iput-object, then iget-object read back through String.length). 6003 + len("xy") = 6005.
+    let data = emu.vm.new_bytes(&[1, 2, 3]);
+    emu.vm.pin(data);
+    let tag = emu.vm.new_string("xy");
+    emu.vm.pin(tag);
+    let boxed = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "boxed", &[Value::Object(data), Value::Object(tag)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(boxed.unwrap().as_i64(), 6005);
+
+    // favg(byte[]): float arithmetic internally (int-to-float, add-float, div-float, float-to-int).
+    // sum = 1000+2001+3002 = 6003; 6003 / 3 = 2001.0 -> 2001.
+    let data = emu.vm.new_bytes(&[1, 2, 3]);
+    emu.vm.pin(data);
+    let favg = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "favg", &[Value::Object(data)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(favg.unwrap().as_i32(), 2001);
+
+    // dscale(4): double arithmetic (int-to-double, mul-double, add-double, double-to-int).
+    // doCommand(4,0) = 4000; 4000 * 2.5 + 0.5 = 10000.5 -> 10000.
+    let dscale = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "dscale", &[Value::Int(4)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(dscale.unwrap().as_i32(), 10000);
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

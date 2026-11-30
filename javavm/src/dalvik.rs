@@ -4,15 +4,17 @@
 //! calls it through the JNI layer, and backs arrays and strings with the VM heap, so a plugin dex
 //! drives `doCommandNative` with no hand-written orchestration.
 //!
-//! Register values are a 32-bit int or an object reference (`Slot`). Supported opcodes: const
-//! (4/16/32/high16), move(/from16)/move-result(-object), the int arithmetic families (binop 23x,
-//! /2addr, /lit8, /lit16 incl. rsub), the int-to-byte/char/short conversions, if-test/if-testz/
-//! goto, invoke-static/direct, array-length, new-array and aget-byte/aput-byte for `byte[]`,
-//! const-string, return(-object/-void). Wide (64-bit) values, cmp-long and the long arithmetic
-//! families, new-instance/invoke-virtual/iget/iput for objects, sget/sput with an automatic
-//! `<clinit>`, and throw/move-exception with the code item's try/catch table are handled too.
-//! Object arrays and the float/double opcodes are not yet; an unsupported opcode stops with an
-//! error naming it.
+//! Register values are a 32-bit primitive, a 64-bit (wide) primitive held in a register pair, or an
+//! object reference (`Slot`); floating-point is held in the Int/Wide bit pattern. Supported opcodes:
+//! const (4/16/32/high16, wide), move(/from16/16)/move-result(-object/-wide), the int and long
+//! arithmetic families (binop 23x, /2addr, /lit8, /lit16 incl. rsub), the float and double
+//! arithmetic families (binop 23x, /2addr), neg/not, the full set of numeric conversions, cmp-long
+//! and cmp{l,g}-{float,double}, if-test/if-testz/goto, invoke-static/direct/virtual/interface,
+//! new-instance, array-length, new-array of any element type and the full aget/aput and iget/iput
+//! families (int/wide/object/boolean/byte/char/short), const-string, sget/sput with an automatic
+//! `<clinit>`, throw/move-exception with the code item's try/catch table, and return(-wide/-object/
+//! -void). `filled-new-array`, `packed/sparse-switch` and `invoke-*/range` are not yet; an
+//! unsupported opcode stops with an error naming it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -112,15 +114,21 @@ pub trait Runtime {
     /// `Ljava/lang/IllegalStateException;`), for matching a `catch`.
     fn instance_of(&mut self, obj: ObjectId, class_descriptor: &str) -> bool;
     fn new_instance(&mut self, class: &str) -> std::result::Result<ObjectId, String>;
-    fn new_byte_array(&mut self, len: i32) -> std::result::Result<ObjectId, String>;
+    /// A new array of `len` default elements. `ty` is the array type descriptor (`[B`, `[I`,
+    /// `[Ljava/lang/String;`, `[[I`); the element type picks the backing storage.
+    fn new_array(&mut self, ty: &str, len: i32) -> std::result::Result<ObjectId, String>;
     fn array_length(&mut self, array: ObjectId) -> std::result::Result<i32, String>;
-    /// `byte[]` element, sign-extended to i32 (as `aget-byte`).
-    fn aget_byte(&mut self, array: ObjectId, index: i32) -> std::result::Result<i32, String>;
-    fn aput_byte(&mut self, array: ObjectId, index: i32, value: i32) -> std::result::Result<(), String>;
+    /// An array element as a register value: byte/short sign-extended and boolean/char zero-extended
+    /// to an `Int`, `long`/`double` a `Wide`, an object array element an `Obj`. The element type is
+    /// the array's own, so the caller passes no type.
+    fn aget(&mut self, array: ObjectId, index: i32) -> std::result::Result<Slot, String>;
+    /// Stores a register value into an array element, narrowing an `Int` to the array's element type.
+    fn aput(&mut self, array: ObjectId, index: i32, value: Slot) -> std::result::Result<(), String>;
     fn new_string(&mut self, text: &str) -> std::result::Result<ObjectId, String>;
-    /// An `int` instance field by name.
-    fn iget_int(&mut self, obj: ObjectId, field: &str) -> std::result::Result<i32, String>;
-    fn iput_int(&mut self, obj: ObjectId, field: &str, value: i32) -> std::result::Result<(), String>;
+    /// An instance field by name as a register value. `ty` is the field's type descriptor, used only
+    /// to choose the default (`Obj(None)`, `Wide(0)` or `Int(0)`) when the field was never set.
+    fn iget(&mut self, obj: ObjectId, field: &str, ty: &str) -> std::result::Result<Slot, String>;
+    fn iput(&mut self, obj: ObjectId, field: &str, value: Slot, ty: &str) -> std::result::Result<(), String>;
 }
 
 /// Runs dex methods from one dex against a runtime for everything the dex does not define itself.
@@ -358,13 +366,10 @@ impl<'a> Interpreter<'a> {
                     pc += 1;
                 }
                 0x23 => {
-                    // new-array vA, vB, type@CCCC (only byte[] is handled)
-                    let ty = self.dex.type_name(insns[pc + 1] as u32)?;
-                    if ty != "[B" {
-                        return Err(DalvikError::Runtime(format!("new-array of unsupported type {ty}")));
-                    }
+                    // new-array vA, vB, type@CCCC (any element type)
+                    let ty = self.dex.type_name(insns[pc + 1] as u32)?.to_string();
                     let len = geti(&regs, b_nib)?;
-                    let id = self.rt.new_byte_array(len).map_err(DalvikError::Runtime)?;
+                    let id = self.rt.new_array(&ty, len).map_err(DalvikError::Runtime)?;
                     set(&mut regs, a_nib, Slot::Obj(Some(id)))?;
                     pc += 2;
                 }
@@ -386,22 +391,25 @@ impl<'a> Interpreter<'a> {
                         pc += 2;
                     }
                 }
-                0x48 => {
-                    // aget-byte vAA, vBB, vCC
-                    let array = get(&regs, (insns[pc + 1] & 0xff) as u32)?.obj((insns[pc + 1] & 0xff) as u32)?;
-                    let array = array.ok_or_else(|| DalvikError::Runtime("aget-byte on null".into()))?;
+                // aget / -wide / -object / -boolean / -byte / -char / -short vAA, vBB, vCC (23x)
+                0x44..=0x4a => {
+                    let array_reg = (insns[pc + 1] & 0xff) as u32;
+                    let array = get(&regs, array_reg)?.obj(array_reg)?.ok_or_else(|| DalvikError::Runtime("aget on null".into()))?;
                     let index = geti(&regs, (insns[pc + 1] >> 8) as u32)?;
-                    let v = self.rt.aget_byte(array, index).map_err(DalvikError::Runtime)?;
-                    set(&mut regs, aa, Slot::Int(v))?;
+                    let slot = self.rt.aget(array, index).map_err(DalvikError::Runtime)?;
+                    match slot {
+                        Slot::Wide(w) => setw(&mut regs, aa, w)?,
+                        other => set(&mut regs, aa, other)?,
+                    }
                     pc += 2;
                 }
-                0x4f => {
-                    // aput-byte vAA, vBB, vCC
-                    let value = geti(&regs, aa)?;
-                    let array = get(&regs, (insns[pc + 1] & 0xff) as u32)?.obj((insns[pc + 1] & 0xff) as u32)?;
-                    let array = array.ok_or_else(|| DalvikError::Runtime("aput-byte on null".into()))?;
+                // aput / -wide / -object / -boolean / -byte / -char / -short vAA, vBB, vCC (23x)
+                0x4b..=0x51 => {
+                    let value = if op == 0x4c { Slot::Wide(getw(&regs, aa)?) } else { get(&regs, aa)? };
+                    let array_reg = (insns[pc + 1] & 0xff) as u32;
+                    let array = get(&regs, array_reg)?.obj(array_reg)?.ok_or_else(|| DalvikError::Runtime("aput on null".into()))?;
                     let index = geti(&regs, (insns[pc + 1] >> 8) as u32)?;
-                    self.rt.aput_byte(array, index, value).map_err(DalvikError::Runtime)?;
+                    self.rt.aput(array, index, value).map_err(DalvikError::Runtime)?;
                     pc += 2;
                 }
                 0x22 => {
@@ -412,22 +420,25 @@ impl<'a> Interpreter<'a> {
                     set(&mut regs, aa, Slot::Obj(Some(id)))?;
                     pc += 2;
                 }
-                0x52 => {
-                    // iget vA, vB, field@CCCC (int)
+                // iget / -wide / -object / -boolean / -byte / -char / -short vA, vB, field@CCCC (22c)
+                0x52..=0x58 => {
                     let obj = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("iget on null".into()))?;
-                    let (_, field, _) = self.dex.field_ref(insns[pc + 1] as u32)?;
-                    let field = field.to_string();
-                    let v = self.rt.iget_int(obj, &field).map_err(DalvikError::Runtime)?;
-                    set(&mut regs, a_nib, Slot::Int(v))?;
+                    let (_, field, ty) = self.dex.field_ref(insns[pc + 1] as u32)?;
+                    let (field, ty) = (field.to_string(), ty.to_string());
+                    let slot = self.rt.iget(obj, &field, &ty).map_err(DalvikError::Runtime)?;
+                    match slot {
+                        Slot::Wide(w) => setw(&mut regs, a_nib, w)?,
+                        other => set(&mut regs, a_nib, other)?,
+                    }
                     pc += 2;
                 }
-                0x59 => {
-                    // iput vA, vB, field@CCCC (int)
-                    let v = geti(&regs, a_nib)?;
+                // iput / -wide / -object / -boolean / -byte / -char / -short vA, vB, field@CCCC (22c)
+                0x59..=0x5f => {
+                    let value = if op == 0x5a { Slot::Wide(getw(&regs, a_nib)?) } else { get(&regs, a_nib)? };
                     let obj = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("iput on null".into()))?;
-                    let (_, field, _) = self.dex.field_ref(insns[pc + 1] as u32)?;
-                    let field = field.to_string();
-                    self.rt.iput_int(obj, &field, v).map_err(DalvikError::Runtime)?;
+                    let (_, field, ty) = self.dex.field_ref(insns[pc + 1] as u32)?;
+                    let (field, ty) = (field.to_string(), ty.to_string());
+                    self.rt.iput(obj, &field, value, &ty).map_err(DalvikError::Runtime)?;
                     pc += 2;
                 }
                 0x60..=0x66 => {
@@ -544,6 +555,79 @@ impl<'a> Interpreter<'a> {
                     let v = int_lit(op - 0xd8, geti(&regs, (insns[pc + 1] & 0xff) as u32)?, (insns[pc + 1] >> 8) as i8 as i32, pc)?;
                     set(&mut regs, aa, Slot::Int(v))?;
                     pc += 2;
+                }
+                // cmpl-float / cmpg-float / cmpl-double / cmpg-double vAA, vBB, vCC (23x): -1/0/1, with
+                // NaN giving -1 for the "l" forms and 1 for the "g" forms (the bias in the name).
+                0x2d..=0x30 => {
+                    let bb = (insns[pc + 1] & 0xff) as u32;
+                    let cc = (insns[pc + 1] >> 8) as u32;
+                    let ord = if op <= 0x2e {
+                        f32::from_bits(geti(&regs, bb)? as u32).partial_cmp(&f32::from_bits(geti(&regs, cc)? as u32))
+                    } else {
+                        f64::from_bits(getw(&regs, bb)? as u64).partial_cmp(&f64::from_bits(getw(&regs, cc)? as u64))
+                    };
+                    let v = match ord {
+                        Some(std::cmp::Ordering::Less) => -1,
+                        Some(std::cmp::Ordering::Equal) => 0,
+                        Some(std::cmp::Ordering::Greater) => 1,
+                        None if op == 0x2d || op == 0x2f => -1, // cmpl: NaN sorts low
+                        None => 1,                              // cmpg: NaN sorts high
+                    };
+                    set(&mut regs, aa, Slot::Int(v))?;
+                    pc += 2;
+                }
+                // neg-int / not-int / neg-long / not-long / neg-float / neg-double vA, vB (12x)
+                0x7b..=0x80 => {
+                    match op {
+                        0x7b => { let v = geti(&regs, b_nib)?.wrapping_neg(); set(&mut regs, a_nib, Slot::Int(v))? }
+                        0x7c => { let v = !geti(&regs, b_nib)?; set(&mut regs, a_nib, Slot::Int(v))? }
+                        0x7d => { let v = getw(&regs, b_nib)?.wrapping_neg(); setw(&mut regs, a_nib, v)? }
+                        0x7e => { let v = !getw(&regs, b_nib)?; setw(&mut regs, a_nib, v)? }
+                        0x7f => { let v = (-f32::from_bits(geti(&regs, b_nib)? as u32)).to_bits() as i32; set(&mut regs, a_nib, Slot::Int(v))? }
+                        _ => { let v = (-f64::from_bits(getw(&regs, b_nib)? as u64)).to_bits() as i64; setw(&mut regs, a_nib, v)? } // neg-double
+                    }
+                    pc += 1;
+                }
+                // Numeric conversions to/from float and double vA, vB (12x). The int/long ones (0x81,
+                // 0x84, 0x8d..0x8f) are handled above; these are the floating-point conversions. Rust's
+                // float-to-int `as` saturates and maps NaN to 0, which matches the JVM's f2i/d2i.
+                0x82 => { let v = (geti(&regs, b_nib)? as f32).to_bits() as i32; set(&mut regs, a_nib, Slot::Int(v))?; pc += 1; } // int-to-float
+                0x83 => { let v = (geti(&regs, b_nib)? as f64).to_bits() as i64; setw(&mut regs, a_nib, v)?; pc += 1; } // int-to-double
+                0x85 => { let v = (getw(&regs, b_nib)? as f32).to_bits() as i32; set(&mut regs, a_nib, Slot::Int(v))?; pc += 1; } // long-to-float
+                0x86 => { let v = (getw(&regs, b_nib)? as f64).to_bits() as i64; setw(&mut regs, a_nib, v)?; pc += 1; } // long-to-double
+                0x87 => { let v = f32::from_bits(geti(&regs, b_nib)? as u32) as i32; set(&mut regs, a_nib, Slot::Int(v))?; pc += 1; } // float-to-int
+                0x88 => { let v = f32::from_bits(geti(&regs, b_nib)? as u32) as i64; setw(&mut regs, a_nib, v)?; pc += 1; } // float-to-long
+                0x89 => { let v = (f32::from_bits(geti(&regs, b_nib)? as u32) as f64).to_bits() as i64; setw(&mut regs, a_nib, v)?; pc += 1; } // float-to-double
+                0x8a => { let v = f64::from_bits(getw(&regs, b_nib)? as u64) as i32; set(&mut regs, a_nib, Slot::Int(v))?; pc += 1; } // double-to-int
+                0x8b => { let v = f64::from_bits(getw(&regs, b_nib)? as u64) as i64; setw(&mut regs, a_nib, v)?; pc += 1; } // double-to-long
+                0x8c => { let v = (f64::from_bits(getw(&regs, b_nib)? as u64) as f32).to_bits() as i32; set(&mut regs, a_nib, Slot::Int(v))?; pc += 1; } // double-to-float
+                // float binop vAA, vBB, vCC (23x): add/sub/mul/div/rem
+                0xa6..=0xaa => {
+                    let b = f32::from_bits(geti(&regs, (insns[pc + 1] & 0xff) as u32)? as u32);
+                    let c = f32::from_bits(geti(&regs, (insns[pc + 1] >> 8) as u32)? as u32);
+                    set(&mut regs, aa, Slot::Int(float_binop(op - 0xa6, b, c).to_bits() as i32))?;
+                    pc += 2;
+                }
+                // double binop vAA, vBB, vCC (23x)
+                0xab..=0xaf => {
+                    let b = f64::from_bits(getw(&regs, (insns[pc + 1] & 0xff) as u32)? as u64);
+                    let c = f64::from_bits(getw(&regs, (insns[pc + 1] >> 8) as u32)? as u64);
+                    setw(&mut regs, aa, double_binop(op - 0xab, b, c).to_bits() as i64)?;
+                    pc += 2;
+                }
+                // float binop/2addr vA, vB (12x)
+                0xc6..=0xca => {
+                    let a = f32::from_bits(geti(&regs, a_nib)? as u32);
+                    let b = f32::from_bits(geti(&regs, b_nib)? as u32);
+                    set(&mut regs, a_nib, Slot::Int(float_binop(op - 0xc6, a, b).to_bits() as i32))?;
+                    pc += 1;
+                }
+                // double binop/2addr vA, vB (12x)
+                0xcb..=0xcf => {
+                    let a = f64::from_bits(getw(&regs, a_nib)? as u64);
+                    let b = f64::from_bits(getw(&regs, b_nib)? as u64);
+                    setw(&mut regs, a_nib, double_binop(op - 0xcb, a, b).to_bits() as i64)?;
+                    pc += 1;
                 }
                 _ => return Err(DalvikError::UnsupportedOpcode { op, at: pc }),
             }
@@ -672,6 +756,145 @@ fn int_lit(kind: u8, v: i32, lit: i32, pc: usize) -> Result<i32> {
     }
 }
 
+fn float_binop(kind: u8, a: f32, b: f32) -> f32 {
+    match kind {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => a / b,
+        _ => a % b, // rem-float: IEEE remainder is fmod in Java, which `%` is for f32
+    }
+}
+
+fn double_binop(kind: u8, a: f64, b: f64) -> f64 {
+    match kind {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => a / b,
+        _ => a % b,
+    }
+}
+
+// Shared mapping between the VM heap's `Value`/`Array` and the interpreter's `Slot`, so the one
+// `Runtime` the emulator builds and the test runtime both route array and field access the same way.
+
+/// A stored `Value` as a register `Slot`, keeping a float/double in the Int/Wide bit pattern the
+/// interpreter holds floating-point in.
+pub fn value_to_slot(v: crate::Value) -> Slot {
+    use crate::Value;
+    match v {
+        Value::Long(w) => Slot::Wide(w),
+        Value::Double(d) => Slot::Wide(d.to_bits() as i64),
+        Value::Float(f) => Slot::Int(f.to_bits() as i32),
+        Value::Object(_) => Slot::Obj(v.object()),
+        Value::Void => Slot::Int(0),
+        other => Slot::Int(other.as_i32()),
+    }
+}
+
+/// A register `Slot` as a `Value` of JVM type `ty`: a float/double slot (bits in Int/Wide) becomes a
+/// real `Float`/`Double`, and a narrow-int slot its declared primitive, so the stored value reads
+/// back correctly and a native sees the right type.
+pub fn slot_to_value(s: Slot, ty: &str) -> crate::Value {
+    use crate::Value;
+    match (s, ty.chars().next()) {
+        (Slot::Obj(o), _) => Value::from_object(o),
+        (Slot::Wide(w), Some('D')) => Value::Double(f64::from_bits(w as u64)),
+        (Slot::Wide(w), _) => Value::Long(w),
+        (Slot::Int(i), Some('F')) => Value::Float(f32::from_bits(i as u32)),
+        (Slot::Int(i), Some('Z')) => Value::Boolean(i != 0),
+        (Slot::Int(i), Some('B')) => Value::Byte(i as i8),
+        (Slot::Int(i), Some('C')) => Value::Char(i as u16),
+        (Slot::Int(i), Some('S')) => Value::Short(i as i16),
+        (Slot::Int(i), _) => Value::Int(i),
+    }
+}
+
+/// A new array of `len` default elements, backing storage chosen from the array type descriptor.
+pub fn vm_new_array(vm: &mut crate::Vm, ty: &str, len: i32) -> std::result::Result<ObjectId, String> {
+    use crate::heap::Array;
+    let n = len.max(0) as usize;
+    let elem = ty.strip_prefix('[').ok_or_else(|| format!("not an array type: {ty}"))?;
+    let array = match elem.chars().next() {
+        Some('Z') => Array::Boolean(vec![0; n]),
+        Some('B') => Array::Byte(vec![0; n]),
+        Some('C') => Array::Char(vec![0; n]),
+        Some('S') => Array::Short(vec![0; n]),
+        Some('I') => Array::Int(vec![0; n]),
+        Some('J') => Array::Long(vec![0; n]),
+        Some('F') => Array::Float(vec![0.0; n]),
+        Some('D') => Array::Double(vec![0.0; n]),
+        Some('L') | Some('[') => Array::Object(vec![None; n]),
+        other => return Err(format!("new-array of unsupported element {other:?}")),
+    };
+    let element_class = match elem.chars().next() {
+        Some('L') => elem.strip_prefix('L').and_then(|c| c.strip_suffix(';')),
+        Some('[') => Some(elem),
+        _ => None,
+    };
+    Ok(vm.new_array(array, element_class))
+}
+
+/// An array element as a `Slot`, applying the sign/zero extension of the element type.
+pub fn vm_aget(vm: &crate::Vm, array: ObjectId, index: i32) -> std::result::Result<Slot, String> {
+    use crate::heap::Array;
+    let a = vm.array(array).ok_or("not an array")?;
+    let i = index as usize;
+    let oob = || format!("array index {index} out of bounds (len {})", a.len());
+    Ok(match a {
+        Array::Boolean(v) => Slot::Int(*v.get(i).ok_or_else(oob)? as i32),
+        Array::Byte(v) => Slot::Int(*v.get(i).ok_or_else(oob)? as i32),
+        Array::Char(v) => Slot::Int(*v.get(i).ok_or_else(oob)? as i32),
+        Array::Short(v) => Slot::Int(*v.get(i).ok_or_else(oob)? as i32),
+        Array::Int(v) => Slot::Int(*v.get(i).ok_or_else(oob)?),
+        Array::Long(v) => Slot::Wide(*v.get(i).ok_or_else(oob)?),
+        Array::Float(v) => Slot::Int(v.get(i).ok_or_else(oob)?.to_bits() as i32),
+        Array::Double(v) => Slot::Wide(v.get(i).ok_or_else(oob)?.to_bits() as i64),
+        Array::Object(v) => Slot::Obj(*v.get(i).ok_or_else(oob)?),
+    })
+}
+
+/// Stores a `Slot` into an array element, narrowing to the element type.
+pub fn vm_aput(vm: &mut crate::Vm, array: ObjectId, index: i32, value: Slot) -> std::result::Result<(), String> {
+    use crate::heap::Array;
+    let a = vm.array_mut(array).ok_or("not an array")?;
+    let i = index as usize;
+    let len = a.len();
+    let oob = || format!("array index {index} out of bounds (len {len})");
+    let s = |e: DalvikError| e.to_string();
+    match a {
+        Array::Boolean(v) => *v.get_mut(i).ok_or_else(oob)? = (value.int(0).map_err(s)? & 1) as u8,
+        Array::Byte(v) => *v.get_mut(i).ok_or_else(oob)? = value.int(0).map_err(s)? as i8,
+        Array::Char(v) => *v.get_mut(i).ok_or_else(oob)? = value.int(0).map_err(s)? as u16,
+        Array::Short(v) => *v.get_mut(i).ok_or_else(oob)? = value.int(0).map_err(s)? as i16,
+        Array::Int(v) => *v.get_mut(i).ok_or_else(oob)? = value.int(0).map_err(s)?,
+        Array::Long(v) => *v.get_mut(i).ok_or_else(oob)? = value.wide(0).map_err(s)?,
+        Array::Float(v) => *v.get_mut(i).ok_or_else(oob)? = f32::from_bits(value.int(0).map_err(s)? as u32),
+        Array::Double(v) => *v.get_mut(i).ok_or_else(oob)? = f64::from_bits(value.wide(0).map_err(s)? as u64),
+        Array::Object(v) => *v.get_mut(i).ok_or_else(oob)? = value.obj(0).map_err(s)?,
+    }
+    Ok(())
+}
+
+/// An instance field as a `Slot`, defaulting by the field's type descriptor when it was never set.
+pub fn vm_iget(vm: &crate::Vm, obj: ObjectId, field: &str, ty: &str) -> Slot {
+    match vm.heap.get(obj).and_then(|o| o.fields.get(field)).copied() {
+        Some(v) => value_to_slot(v),
+        None => match ty.chars().next() {
+            Some('L') | Some('[') => Slot::Obj(None),
+            Some('J') | Some('D') => Slot::Wide(0),
+            _ => Slot::Int(0),
+        },
+    }
+}
+
+/// Stores a `Slot` into an instance field, typed by the field's descriptor.
+pub fn vm_iput(vm: &mut crate::Vm, obj: ObjectId, field: &str, value: Slot, ty: &str) -> std::result::Result<(), String> {
+    vm.heap.get_mut(obj).ok_or("no object")?.fields.insert(field.into(), slot_to_value(value, ty));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,31 +934,23 @@ mod tests {
             let c = self.vm.class(internal);
             Ok(self.vm.new_object(c))
         }
-        fn iget_int(&mut self, obj: ObjectId, field: &str) -> std::result::Result<i32, String> {
-            Ok(self.vm.heap.get(obj).and_then(|o| o.fields.get(field)).map(|v| v.as_i32()).unwrap_or(0))
+        fn iget(&mut self, obj: ObjectId, field: &str, ty: &str) -> std::result::Result<Slot, String> {
+            Ok(vm_iget(&self.vm, obj, field, ty))
         }
-        fn iput_int(&mut self, obj: ObjectId, field: &str, value: i32) -> std::result::Result<(), String> {
-            self.vm.heap.get_mut(obj).ok_or("no object")?.fields.insert(field.into(), crate::Value::Int(value));
-            Ok(())
+        fn iput(&mut self, obj: ObjectId, field: &str, value: Slot, ty: &str) -> std::result::Result<(), String> {
+            vm_iput(&mut self.vm, obj, field, value, ty)
         }
-        fn new_byte_array(&mut self, len: i32) -> std::result::Result<ObjectId, String> {
-            Ok(self.vm.new_bytes(&vec![0u8; len.max(0) as usize]))
+        fn new_array(&mut self, ty: &str, len: i32) -> std::result::Result<ObjectId, String> {
+            vm_new_array(&mut self.vm, ty, len)
         }
         fn array_length(&mut self, array: ObjectId) -> std::result::Result<i32, String> {
             self.vm.array(array).map(|a| a.len() as i32).ok_or_else(|| "not an array".into())
         }
-        fn aget_byte(&mut self, array: ObjectId, index: i32) -> std::result::Result<i32, String> {
-            let b = self.vm.bytes(array).ok_or("not a byte[]")?;
-            b.get(index as usize).map(|&x| x as i8 as i32).ok_or_else(|| "index out of bounds".into())
+        fn aget(&mut self, array: ObjectId, index: i32) -> std::result::Result<Slot, String> {
+            vm_aget(&self.vm, array, index)
         }
-        fn aput_byte(&mut self, array: ObjectId, index: i32, value: i32) -> std::result::Result<(), String> {
-            match self.vm.array_mut(array) {
-                Some(crate::heap::Array::Byte(v)) => {
-                    *v.get_mut(index as usize).ok_or("index out of bounds")? = value as i8;
-                    Ok(())
-                }
-                _ => Err("not a byte[]".into()),
-            }
+        fn aput(&mut self, array: ObjectId, index: i32, value: Slot) -> std::result::Result<(), String> {
+            vm_aput(&mut self.vm, array, index, value)
         }
         fn new_string(&mut self, text: &str) -> std::result::Result<ObjectId, String> {
             Ok(self.vm.new_string(text))
@@ -849,5 +1064,44 @@ mod tests {
         // out[i] = (byte)((data[i] & 0xff) * 1000 + i): 1000, 2001, 3002 -> low 8 bits.
         let bytes = rt.vm.bytes(out).unwrap();
         assert_eq!(bytes, vec![1000u32 as u8, 2001u32 as u8, 3002u32 as u8]);
+    }
+
+    #[test]
+    fn runs_int_array_widen() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let input = rt.vm.new_bytes(&[1, 2, 3]);
+        rt.vm.pin(input);
+        let out = {
+            let mut interp = Interpreter::new(&dex, &mut rt);
+            match interp.call_static("Lplugin/Orchestrator;", "widen", &[Slot::Obj(Some(input))]).unwrap() {
+                Some(Slot::Obj(Some(id))) => id,
+                other => panic!("{other:?}"),
+            }
+        };
+        // An int[] (new-array [I, aput-int/aget-byte), full 32-bit values kept.
+        match rt.vm.array(out) {
+            Some(crate::heap::Array::Int(v)) => assert_eq!(*v, vec![1000, 2001, 3002]),
+            other => panic!("not an int[]: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn runs_float_and_double_arithmetic() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let data = rt.vm.new_bytes(&[1, 2, 3]);
+        rt.vm.pin(data);
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        // favg: float sum 6003 / 3 = 2001.0 -> 2001 (int-to-float, add-float, div-float, float-to-int).
+        let favg = interp.call_static("Lplugin/Orchestrator;", "favg", &[Slot::Obj(Some(data))]).unwrap();
+        assert!(matches!(favg, Some(Slot::Int(2001))), "got {favg:?}");
+        // dscale(4): 4000 * 2.5 + 0.5 = 10000.5 -> 10000 (int-to-double, mul/add-double, double-to-int).
+        let dscale = interp.call_static("Lplugin/Orchestrator;", "dscale", &[Slot::Int(4)]).unwrap();
+        assert!(matches!(dscale, Some(Slot::Int(10000))), "got {dscale:?}");
     }
 }

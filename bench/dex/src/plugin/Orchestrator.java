@@ -101,4 +101,63 @@ public class Orchestrator {
         }
         return out;
     }
+
+    // int[] out (not byte[]): exercises new-array [I, aget on the byte[] in and aput-int on the
+    // int[] out, with the full 32-bit native result kept (no &0xff truncation).
+    public static int[] widen(byte[] data) {
+        int[] out = new int[data.length];
+        for (int i = 0; i < data.length; i++) {
+            out[i] = doCommand(data[i] & 0xff, i);
+        }
+        return out;
+    }
+
+    // An array of references: exercises new-array of an object type and aput-object/aget-object.
+    public static String[] names(int n) {
+        String[] out = new String[n];
+        for (int i = 0; i < n; i++) {
+            out[i] = "cmd-" + doCommand(i, 0);
+        }
+        return out;
+    }
+
+    // A dex object with a wide field and a reference field: exercises iget/iput-wide and
+    // iget/iput-object (the tag is read back through String.length).
+    static final class Box {
+        long total;
+        String tag;
+
+        void addWide(long x) {
+            total += x;
+        }
+
+        void setTag(String t) {
+            tag = t;
+        }
+    }
+
+    public static long boxed(byte[] data, String tag) {
+        Box b = new Box();
+        b.setTag(tag);
+        for (int i = 0; i < data.length; i++) {
+            b.addWide(doCommand(data[i] & 0xff, i));
+        }
+        return b.total + b.tag.length();
+    }
+
+    // Float arithmetic: int-to-float on the native results, add-float, div-float, float-to-int.
+    public static int favg(byte[] data) {
+        float sum = 0f;
+        for (int i = 0; i < data.length; i++) {
+            sum += doCommand(data[i] & 0xff, i);
+        }
+        return (int) (sum / data.length);
+    }
+
+    // Double arithmetic: int-to-double, mul-double, add-double, double-to-int.
+    public static int dscale(int n) {
+        double v = doCommand(n, 0);
+        v = v * 2.5 + 0.5;
+        return (int) v;
+    }
 }

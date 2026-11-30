@@ -83,32 +83,24 @@ impl Runtime for EmuRuntime<'_> {
         let id = self.emu.vm.new_object(cls);
         Ok(self.pin(id))
     }
-    fn iget_int(&mut self, obj: ObjectId, field: &str) -> Result<i32, String> {
-        Ok(self.emu.vm.heap.get(obj).and_then(|o| o.fields.get(field)).map(|v| v.as_i32()).unwrap_or(0))
+    fn iget(&mut self, obj: ObjectId, field: &str, ty: &str) -> Result<Slot, String> {
+        Ok(javavm::dalvik::vm_iget(&self.emu.vm, obj, field, ty))
     }
-    fn iput_int(&mut self, obj: ObjectId, field: &str, value: i32) -> Result<(), String> {
-        self.emu.vm.heap.get_mut(obj).ok_or("no object")?.fields.insert(field.into(), Value::Int(value));
-        Ok(())
+    fn iput(&mut self, obj: ObjectId, field: &str, value: Slot, ty: &str) -> Result<(), String> {
+        javavm::dalvik::vm_iput(&mut self.emu.vm, obj, field, value, ty)
     }
-    fn new_byte_array(&mut self, len: i32) -> Result<ObjectId, String> {
-        let id = self.emu.vm.new_bytes(&vec![0u8; len.max(0) as usize]);
+    fn new_array(&mut self, ty: &str, len: i32) -> Result<ObjectId, String> {
+        let id = javavm::dalvik::vm_new_array(&mut self.emu.vm, ty, len)?;
         Ok(self.pin(id))
     }
     fn array_length(&mut self, array: ObjectId) -> Result<i32, String> {
         self.emu.vm.array(array).map(|a| a.len() as i32).ok_or_else(|| "not an array".into())
     }
-    fn aget_byte(&mut self, array: ObjectId, index: i32) -> Result<i32, String> {
-        let bytes = self.emu.vm.bytes(array).ok_or("not a byte[]")?;
-        bytes.get(index as usize).map(|&b| b as i8 as i32).ok_or_else(|| format!("index {index} out of bounds"))
+    fn aget(&mut self, array: ObjectId, index: i32) -> Result<Slot, String> {
+        javavm::dalvik::vm_aget(&self.emu.vm, array, index)
     }
-    fn aput_byte(&mut self, array: ObjectId, index: i32, value: i32) -> Result<(), String> {
-        match self.emu.vm.array_mut(array) {
-            Some(javavm::heap::Array::Byte(v)) => {
-                *v.get_mut(index as usize).ok_or_else(|| format!("index {index} out of bounds"))? = value as i8;
-                Ok(())
-            }
-            _ => Err("not a byte[]".into()),
-        }
+    fn aput(&mut self, array: ObjectId, index: i32, value: Slot) -> Result<(), String> {
+        javavm::dalvik::vm_aput(&mut self.emu.vm, array, index, value)
     }
     fn new_string(&mut self, text: &str) -> Result<ObjectId, String> {
         let id = self.emu.vm.new_string(text);
