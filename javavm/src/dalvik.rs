@@ -9,9 +9,10 @@
 //! /2addr, /lit8, /lit16 incl. rsub), the int-to-byte/char/short conversions, if-test/if-testz/
 //! goto, invoke-static/direct, array-length, new-array and aget-byte/aput-byte for `byte[]`,
 //! const-string, return(-object/-void). Wide (64-bit) values, cmp-long and the long arithmetic
-//! families, new-instance/invoke-virtual/iget/iput for objects, and sget/sput with an automatic
-//! `<clinit>` are handled too. Object arrays and the float/double opcodes are not yet; an
-//! unsupported opcode stops with an error naming it.
+//! families, new-instance/invoke-virtual/iget/iput for objects, sget/sput with an automatic
+//! `<clinit>`, and throw/move-exception with the code item's try/catch table are handled too.
+//! Object arrays and the float/double opcodes are not yet; an unsupported opcode stops with an
+//! error naming it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,11 +35,30 @@ pub enum DalvikError {
     NoResult,
     #[error("division by zero at insn {0}")]
     DivByZero(usize),
+    #[error("uncaught Java exception (object {0:?})")]
+    Thrown(ObjectId),
     #[error("{0}")]
     Runtime(String),
 }
 
 type Result<T> = std::result::Result<T, DalvikError>;
+
+/// The outcome of a call out to the runtime that can throw: a hard failure, or a Java exception the
+/// interpreter may catch with a `try`/`catch` in the calling method.
+#[derive(Debug)]
+pub enum CallError {
+    Throw(ObjectId),
+    Fatal(String),
+}
+
+impl From<CallError> for DalvikError {
+    fn from(e: CallError) -> DalvikError {
+        match e {
+            CallError::Throw(id) => DalvikError::Thrown(id),
+            CallError::Fatal(s) => DalvikError::Runtime(s),
+        }
+    }
+}
 
 /// A Dalvik register value: a 32-bit primitive, a 64-bit (wide) primitive held in a register pair,
 /// or an object reference (possibly null).
@@ -84,10 +104,13 @@ impl Slot {
 pub trait Runtime {
     /// Call a static method the dex does not define with code, by its class descriptor, name and
     /// JVM method descriptor (e.g. `([B)[B`). Returns the result (None for void).
-    fn invoke(&mut self, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, String>;
+    fn invoke(&mut self, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, CallError>;
     /// Call an instance method the dex does not define with code (a superclass or framework
     /// method, such as `Object.<init>`) on `this`. `args` excludes the receiver.
-    fn invoke_instance(&mut self, this: ObjectId, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, String>;
+    fn invoke_instance(&mut self, this: ObjectId, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, CallError>;
+    /// Whether `obj` is an instance of the class named by a type descriptor (e.g.
+    /// `Ljava/lang/IllegalStateException;`), for matching a `catch`.
+    fn instance_of(&mut self, obj: ObjectId, class_descriptor: &str) -> bool;
     fn new_instance(&mut self, class: &str) -> std::result::Result<ObjectId, String>;
     fn new_byte_array(&mut self, len: i32) -> std::result::Result<ObjectId, String>;
     fn array_length(&mut self, array: ObjectId) -> std::result::Result<i32, String>;
@@ -162,6 +185,27 @@ impl<'a> Interpreter<'a> {
         self.run(&code, args)
     }
 
+    /// Finds the catch address for an exception thrown at `pc` in `code`: the first typed catch of
+    /// a covering `try` whose type the exception is an instance of, else the region's catch-all.
+    fn find_handler(&mut self, code: &crate::dex::Code, pc: usize, exc: ObjectId) -> Option<u32> {
+        for t in &code.tries {
+            if (t.start as usize) <= pc && pc < (t.end as usize) {
+                for c in &t.catches {
+                    let ty = self.dex.type_name(c.type_idx).map(|s| s.to_string());
+                    if let Ok(ty) = ty
+                        && self.rt.instance_of(exc, &ty)
+                    {
+                        return Some(c.addr);
+                    }
+                }
+                if let Some(addr) = t.catch_all {
+                    return Some(addr);
+                }
+            }
+        }
+        None
+    }
+
     fn run(&mut self, code: &crate::dex::Code, args: &[Slot]) -> Result<Option<Slot>> {
         let mut regs = vec![Slot::Int(0); code.registers as usize];
         let base = code.registers as usize - code.ins as usize;
@@ -173,6 +217,8 @@ impl<'a> Interpreter<'a> {
         let insns = &code.insns;
         let mut pc = 0usize;
         let mut result: Option<Slot> = None;
+        // The exception a catch handler is about to bind with move-exception, if one just fired.
+        let mut caught: Option<ObjectId> = None;
 
         let get = |regs: &Vec<Slot>, r: u32| -> Result<Slot> { regs.get(r as usize).copied().ok_or(DalvikError::BadRegister(r)) };
         let set = |regs: &mut Vec<Slot>, r: u32, v: Slot| -> Result<()> {
@@ -201,6 +247,23 @@ impl<'a> Interpreter<'a> {
 
             match op {
                 0x00 => pc += 1, // nop
+                0x0d => {
+                    // move-exception vAA: binds the just-caught exception at a handler's entry
+                    let exc = caught.take().ok_or_else(|| DalvikError::Runtime("move-exception with no pending exception".into()))?;
+                    set(&mut regs, aa, Slot::Obj(Some(exc)))?;
+                    pc += 1;
+                }
+                0x27 => {
+                    // throw vAA
+                    let exc = get(&regs, aa)?.obj(aa)?.ok_or_else(|| DalvikError::Runtime("throw of null".into()))?;
+                    match self.find_handler(code, pc, exc) {
+                        Some(addr) => {
+                            caught = Some(exc);
+                            pc = addr as usize;
+                        }
+                        None => return Err(DalvikError::Thrown(exc)),
+                    }
+                }
                 0x01 => {
                     let v = get(&regs, b_nib)?;
                     set(&mut regs, a_nib, v)?;
@@ -402,8 +465,20 @@ impl<'a> Interpreter<'a> {
                         a_nib,
                     ];
                     let args: Vec<Slot> = arg_regs.iter().take(count as usize).map(|&r| get(&regs, r)).collect::<Result<_>>()?;
-                    result = self.invoke(method, &args, op == 0x71)?;
-                    pc += 3;
+                    match self.invoke(method, &args, op == 0x71) {
+                        Ok(r) => {
+                            result = r;
+                            pc += 3;
+                        }
+                        Err(DalvikError::Thrown(exc)) => match self.find_handler(code, pc, exc) {
+                            Some(addr) => {
+                                caught = Some(exc);
+                                pc = addr as usize;
+                            }
+                            None => return Err(DalvikError::Thrown(exc)),
+                        },
+                        Err(e) => return Err(e),
+                    }
                 }
                 0x31 => {
                     // cmp-long vAA, vBB, vCC: -1/0/1
@@ -499,10 +574,10 @@ impl<'a> Interpreter<'a> {
         // a superclass or framework class (e.g. Object.<init>) through `invoke_instance`.
         let descriptor = self.descriptor(self.dex.method_ref(method_index)?.2)?;
         if is_static {
-            self.rt.invoke(&class, &name, &descriptor, args).map_err(DalvikError::Runtime)
+            self.rt.invoke(&class, &name, &descriptor, args).map_err(DalvikError::from)
         } else {
             let this = args.first().and_then(|s| s.obj(0).ok().flatten()).ok_or_else(|| DalvikError::Runtime(format!("instance call {class}.{name} with no receiver")))?;
-            self.rt.invoke_instance(this, &class, &name, &descriptor, &args[1..]).map_err(DalvikError::Runtime)
+            self.rt.invoke_instance(this, &class, &name, &descriptor, &args[1..]).map_err(DalvikError::from)
         }
     }
 
@@ -609,20 +684,27 @@ mod tests {
         vm: Vm,
     }
     impl Runtime for TestRuntime {
-        fn invoke(&mut self, class: &str, name: &str, _: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, String> {
+        fn invoke(&mut self, class: &str, name: &str, _: &str, args: &[Slot]) -> std::result::Result<Option<Slot>, CallError> {
             match (class, name) {
                 ("Lplugin/Orchestrator;", "doCommand") => {
-                    let (a, b) = (as_int(args[0])?, as_int(args[1])?);
+                    let (a, b) = (args[0].int(0).map_err(|e| CallError::Fatal(e.to_string()))?, args[1].int(1).map_err(|e| CallError::Fatal(e.to_string()))?);
                     Ok(Some(Slot::Int(a * 1000 + b)))
                 }
-                _ => Err(format!("unexpected {class}.{name}")),
+                _ => Err(CallError::Fatal(format!("unexpected {class}.{name}"))),
             }
         }
-        fn invoke_instance(&mut self, _: ObjectId, class: &str, name: &str, _: &str, _: &[Slot]) -> std::result::Result<Option<Slot>, String> {
+        fn invoke_instance(&mut self, _: ObjectId, class: &str, name: &str, _: &str, _: &[Slot]) -> std::result::Result<Option<Slot>, CallError> {
             match (class, name) {
                 ("Ljava/lang/Object;", "<init>") => Ok(None), // no-op base constructor
-                _ => Err(format!("unexpected instance {class}.{name}")),
+                _ => Err(CallError::Fatal(format!("unexpected instance {class}.{name}"))),
             }
+        }
+        fn instance_of(&mut self, obj: ObjectId, class_descriptor: &str) -> bool {
+            let internal = class_descriptor.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class_descriptor);
+            let Some(obj_class) = self.vm.heap.get(obj).map(|o| o.class) else {
+                return false;
+            };
+            self.vm.find_class(internal).is_some_and(|t| self.vm.is_assignable(obj_class, t))
         }
         fn new_instance(&mut self, class: &str) -> std::result::Result<ObjectId, String> {
             let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
@@ -658,10 +740,6 @@ mod tests {
         fn new_string(&mut self, text: &str) -> std::result::Result<ObjectId, String> {
             Ok(self.vm.new_string(text))
         }
-    }
-
-    fn as_int(s: Slot) -> std::result::Result<i32, String> {
-        s.int(0).map_err(|e| e.to_string())
     }
 
     fn plugin() -> Option<Dex> {

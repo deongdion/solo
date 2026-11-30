@@ -57,6 +57,25 @@ pub struct Code {
     pub outs: u16,
     /// The instruction stream, as 16-bit code units.
     pub insns: Vec<u16>,
+    /// Try regions and their catch handlers, for exception unwinding.
+    pub tries: Vec<TryItem>,
+}
+
+/// A `try` region `[start, end)` in instruction-unit addresses, with the catch handlers that cover
+/// it. A thrown exception caught here jumps to the first matching catch, or to `catch_all`.
+#[derive(Debug, Clone)]
+pub struct TryItem {
+    pub start: u32,
+    pub end: u32,
+    pub catches: Vec<Catch>,
+    pub catch_all: Option<u32>,
+}
+
+/// One typed catch: an exception of `type_idx` (a type-pool index) jumps to `addr`.
+#[derive(Debug, Clone)]
+pub struct Catch {
+    pub type_idx: u32,
+    pub addr: u32,
 }
 
 /// One method defined in a class: its `method_id` index, access flags and (unless abstract or
@@ -252,18 +271,53 @@ fn read_class_data(bytes: &[u8], off: usize) -> Result<(Vec<Method>, Vec<Method>
     Ok((direct, virt))
 }
 
-/// A `code_item`: registers(u16), ins(u16), outs(u16), tries(u16), debug_off(u32),
-/// insns_size(u32), then that many u16 instruction units. Try/catch and debug info are skipped.
+/// A `code_item`: registers(u16), ins(u16), outs(u16), tries(u16), debug_off(u32), insns_size(u32),
+/// then that many u16 instruction units. When there are try items, a u16 pad (only if insns_size is
+/// odd) is followed by the try_item array and the encoded_catch_handler_list; debug info is skipped.
 fn read_code(bytes: &[u8], off: usize) -> Result<Code> {
     let mut r = Reader::at(bytes, off);
     let registers = r.u16()?;
     let ins = r.u16()?;
     let outs = r.u16()?;
-    let _tries = r.u16()?;
+    let tries_size = r.u16()?;
     let _debug_off = r.u32()?;
     let insns_size = r.u32()?;
     let insns: Vec<u16> = (0..insns_size).map(|_| r.u16()).collect::<Result<_>>()?;
-    Ok(Code { registers, ins, outs, insns })
+    let tries = if tries_size == 0 { Vec::new() } else { read_tries(&mut r, tries_size, insns_size)? };
+    Ok(Code { registers, ins, outs, insns, tries })
+}
+
+/// Reads the `try_item` array and the `encoded_catch_handler_list` that follows it, resolving each
+/// try item's `handler_off` (a byte offset into that list) into the catches it names.
+fn read_tries(r: &mut Reader, tries_size: u16, insns_size: u32) -> Result<Vec<TryItem>> {
+    if insns_size & 1 == 1 {
+        r.u16()?; // padding to 4-byte alignment of the try_item array
+    }
+    // try_item: start_addr(u32), insn_count(u16), handler_off(u16).
+    let raw: Vec<(u32, u16, u16)> = (0..tries_size).map(|_| Ok((r.u32()?, r.u16()?, r.u16()?))).collect::<Result<_>>()?;
+    // The handler list begins here; a try item's handler_off is a byte offset from this point.
+    let handlers_base = r.pos;
+    let handler_count = r.uleb128()?;
+    let mut handlers: std::collections::HashMap<u16, (Vec<Catch>, Option<u32>)> = std::collections::HashMap::new();
+    for _ in 0..handler_count {
+        let rel = (r.pos - handlers_base) as u16;
+        let size = r.sleb128()?;
+        let mut catches = Vec::new();
+        for _ in 0..size.unsigned_abs() {
+            let type_idx = r.uleb128()?;
+            let addr = r.uleb128()?;
+            catches.push(Catch { type_idx, addr });
+        }
+        let catch_all = if size <= 0 { Some(r.uleb128()?) } else { None };
+        handlers.insert(rel, (catches, catch_all));
+    }
+    Ok(raw
+        .into_iter()
+        .map(|(start, count, handler_off)| {
+            let (catches, catch_all) = handlers.get(&handler_off).cloned().unwrap_or_default();
+            TryItem { start, end: start + count as u32, catches, catch_all }
+        })
+        .collect())
 }
 
 /// A little-endian byte cursor with checked reads and uleb128.
@@ -308,6 +362,24 @@ impl<'a> Reader<'a> {
             shift += 7;
             if shift >= 32 {
                 return Err(DexError::Unsupported("overlong uleb128"));
+            }
+        }
+    }
+    fn sleb128(&mut self) -> Result<i32> {
+        let mut result = 0i32;
+        let mut shift = 0;
+        loop {
+            let byte = *self.take(1)?.first().unwrap();
+            result |= ((byte & 0x7f) as i32) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                if shift < 32 && byte & 0x40 != 0 {
+                    result |= -1i32 << shift; // sign-extend
+                }
+                return Ok(result);
+            }
+            if shift >= 32 {
+                return Err(DexError::Unsupported("overlong sleb128"));
             }
         }
     }

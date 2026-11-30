@@ -114,6 +114,14 @@ fn run(arch: Arch) {
         .run_dex_static(&dex, "Lplugin/Orchestrator;", "withBase", &[Value::Int(7)])
         .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
     assert_eq!(with_base.unwrap().as_i32(), 8001);
+
+    // guarded(n): try/catch around the native. guarded(5) runs doCommand(5,0) = 5000; guarded(-1)
+    // throws IllegalStateException, which the catch turns into -1. Exercises new-instance/throw of
+    // an exception model, the try/catch table, move-exception and instance_of matching.
+    let ok = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "guarded", &[Value::Int(5)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(ok.unwrap().as_i32(), 5000);
+    let caught = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "guarded", &[Value::Int(-1)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(caught.unwrap().as_i32(), -1);
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

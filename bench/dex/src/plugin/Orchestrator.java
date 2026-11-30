@@ -60,6 +60,20 @@ public class Orchestrator {
         return sb.toString();
     }
 
+    // A guarded native call: the orchestrator rejects bad input by throwing and catches it, the
+    // way a plugin shields its caller from a failure. Exercises new-instance/throw of an exception
+    // model, move-exception and the try/catch handler table.
+    public static int guarded(int n) {
+        try {
+            if (n < 0) {
+                throw new IllegalStateException("negative");
+            }
+            return doCommand(n, 0);
+        } catch (IllegalStateException e) {
+            return -1;
+        }
+    }
+
     public static int collect(byte[] data) {
         Accumulator acc = new Accumulator();
         for (int i = 0; i < data.length; i++) {

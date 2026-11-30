@@ -4,7 +4,7 @@
 //! lives in a dex decrypted into memory at run time; with this, that dex drives `doCommandNative`
 //! directly, with no hand-written reconstruction of which commands it would have issued.
 
-use javavm::dalvik::{Interpreter, Runtime, Slot};
+use javavm::dalvik::{CallError, Interpreter, Runtime, Slot};
 use javavm::dex::Dex;
 
 use crate::{Emulator, Error, ObjectId, Value};
@@ -28,16 +28,12 @@ impl EmuRuntime<'_> {
 }
 
 impl Runtime for EmuRuntime<'_> {
-    fn invoke(&mut self, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> Result<Option<Slot>, String> {
+    fn invoke(&mut self, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> Result<Option<Slot>, CallError> {
         let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
         let values: Vec<Value> = args.iter().map(slot_to_value).collect();
-        match self.emu.call_static(internal, name, descriptor, &values) {
-            Ok(Value::Void) => Ok(None),
-            Ok(v) => Ok(Some(value_to_slot(v))),
-            Err(e) => Err(e.to_string()),
-        }
+        returned(self.emu.call_static(internal, name, descriptor, &values))
     }
-    fn invoke_instance(&mut self, this: ObjectId, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> Result<Option<Slot>, String> {
+    fn invoke_instance(&mut self, this: ObjectId, class: &str, name: &str, descriptor: &str, args: &[Slot]) -> Result<Option<Slot>, CallError> {
         // java.lang.Object's constructor does nothing observable; a dex <init> chain bottoms out
         // here, and the VM has no model for it, so treat it as a no-op.
         if class == "Ljava/lang/Object;" && name == "<init>" {
@@ -51,29 +47,35 @@ impl Runtime for EmuRuntime<'_> {
         // runs through the VM handler, with <init> dispatched as a constructor so a model sets up
         // its backing data on `this`.
         if self.emu.find_native(&internal, name, descriptor, false, Some(this)).is_some() {
-            return match self.emu.call_method(this, &internal, name, descriptor, &values) {
-                Ok(Value::Void) => Ok(None),
-                Ok(v) => Ok(Some(value_to_slot(v))),
-                Err(e) => Err(e.to_string()),
-            };
+            return returned(self.emu.call_method(this, &internal, name, descriptor, &values));
         }
         let kind = if name == "<init>" { javavm::CallKind::Constructor } else { javavm::CallKind::Virtual };
         let class_id = self.emu.vm.class(&internal);
-        let index = self.emu.vm.method_id(class_id, name, descriptor, false).ok_or_else(|| format!("bad descriptor {descriptor}"))?;
-        let method = self.emu.vm.method(index).ok_or("no such method")?.clone();
+        let index = self.emu.vm.method_id(class_id, name, descriptor, false).ok_or_else(|| CallError::Fatal(format!("bad descriptor {descriptor}")))?;
+        let method = self.emu.vm.method(index).ok_or_else(|| CallError::Fatal("no such method".into()))?.clone();
         // The JNI call path coerces arguments to the declared parameter types as it reads them; a
         // direct handler call must do the same, so a model sees e.g. append(C) with a Value::Char
         // rather than the raw int the interpreter holds in the register.
         let values: Vec<Value> = values.into_iter().zip(&method.sig.params).map(|(v, t)| v.coerce(t)).collect();
-        let result = self.emu.vm.invoke(kind, &method, Some(this), &values).map_err(|e| e.to_string())?;
+        let result = self.emu.vm.invoke(kind, &method, Some(this), &values).map_err(|e| CallError::Fatal(e.to_string()))?;
         if let Some(exc) = self.emu.vm.pending.take() {
-            return Err(format!("Java exception: {}", self.emu.vm.describe_throwable(exc)));
+            return Err(CallError::Throw(exc));
         }
         Ok(match result {
             _ if kind == javavm::CallKind::Constructor => None,
             Value::Void => None,
             v => Some(value_to_slot(v)),
         })
+    }
+    fn instance_of(&mut self, obj: ObjectId, class_descriptor: &str) -> bool {
+        let internal = class_descriptor.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class_descriptor);
+        let Some(obj_class) = self.emu.vm.heap.get(obj).map(|o| o.class) else {
+            return false;
+        };
+        match self.emu.vm.find_class(internal) {
+            Some(target) => self.emu.vm.is_assignable(obj_class, target),
+            None => false,
+        }
     }
     fn new_instance(&mut self, class: &str) -> Result<ObjectId, String> {
         let internal = class.strip_prefix('L').and_then(|c| c.strip_suffix(';')).unwrap_or(class);
@@ -111,6 +113,17 @@ impl Runtime for EmuRuntime<'_> {
     fn new_string(&mut self, text: &str) -> Result<ObjectId, String> {
         let id = self.emu.vm.new_string(text);
         Ok(self.pin(id))
+    }
+}
+
+/// Maps a JNI call result to the interpreter's: a thrown Java exception becomes a catchable
+/// `CallError::Throw` carrying the exception object, any other error a fatal.
+fn returned(r: Result<Value, Error>) -> Result<Option<Slot>, CallError> {
+    match r {
+        Ok(Value::Void) => Ok(None),
+        Ok(v) => Ok(Some(value_to_slot(v))),
+        Err(Error::JavaException { exception, .. }) => Err(CallError::Throw(exception)),
+        Err(e) => Err(CallError::Fatal(e.to_string())),
     }
 }
 
