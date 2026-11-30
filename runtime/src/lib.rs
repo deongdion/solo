@@ -275,6 +275,13 @@ impl Emulator {
         // The app's data directory, from the same package `/proc/self/maps` uses, so the framework
         // models (`Context.getCacheDir`, ...) and the file system name one app.
         emulator.vm.app_data_dir = format!("/data/user/0/{}", emulator.kernel.config.package);
+        // A 64-bit process's /proc/self/exe is the 64-bit zygote, app_process64; the 32-bit name
+        // belongs to an arm32 process. A library that reads its own exe to confirm the ABI it runs
+        // under (libaosl does, and aborts on a mismatch) must see a name that matches the CPU. Only
+        // upgrade the default, so an explicitly set executable is left as chosen.
+        if arch == Arch::Arm64 && emulator.kernel.config.executable == "/system/bin/app_process" {
+            emulator.kernel.config.executable = "/system/bin/app_process64".into();
+        }
         emulator.setup(&options.env)?;
         emulator.install_jni()?;
         if options.java_models {

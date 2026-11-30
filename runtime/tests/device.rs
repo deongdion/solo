@@ -193,3 +193,17 @@ fn device_arm64() {
 fn device_arm32() {
     run(Arch::Arm32);
 }
+
+/// A 64-bit process's /proc/self/exe is the 64-bit zygote app_process64, not the 32-bit name;
+/// a library that reads its exe to confirm its ABI (Agora's libaosl) must see a matching name.
+#[test]
+fn arm64_executable_is_the_64_bit_zygote() {
+    let Some((emu, _)) = emulator(Arch::Arm64) else { return };
+    assert_eq!(emu.kernel.config.executable, "/system/bin/app_process64");
+}
+
+#[test]
+fn arm32_executable_is_the_32_bit_zygote() {
+    let Some((emu, _)) = emulator(Arch::Arm32) else { return };
+    assert_eq!(emu.kernel.config.executable, "/system/bin/app_process");
+}
