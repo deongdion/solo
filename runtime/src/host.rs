@@ -277,7 +277,8 @@ impl Emulator {
                 let info = self.arg(1);
                 let Some(module) = self.linker.module_at(address).cloned() else { return Ok(0) };
                 let word = self.word();
-                let path = self.host.string(self.cpu.as_mut(), &module.path)?;
+                let guest_path = self.kernel.guest_library_path(&module.name, word == 8);
+                let path = self.host.string(self.cpu.as_mut(), &guest_path)?;
                 let (sname, saddr) = match module.closest_symbol(address) {
                     Some((name, at)) => (self.host.string(self.cpu.as_mut(), &name)?, at),
                     None => (0, 0),
@@ -295,7 +296,8 @@ impl Emulator {
                 let modules = self.linker.modules.clone();
                 let info = self.host.alloc(self.cpu.as_mut(), &vec![0u8; size as usize])?;
                 for module in modules {
-                    let name = self.host.string(self.cpu.as_mut(), &module.path)?;
+                    let guest_path = self.kernel.guest_library_path(&module.name, word == 8);
+                    let name = self.host.string(self.cpu.as_mut(), &guest_path)?;
                     self.write_guest_word(info, module.base)?;
                     self.write_guest_word(info + word, name)?;
                     self.write_guest_word(info + 2 * word, module.phdr)?;

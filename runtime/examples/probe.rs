@@ -33,6 +33,7 @@ fn main() {
     let mut options = Options::new(arch);
     options.library_dirs = dirs;
     options.kernel.echo_output = false;
+    options.kernel.trace_files = std::env::var("PROBE_TRACE").is_ok();
     options.budget = 2_000_000_000;
     let mut emu = Emulator::new(options).expect("emulator");
 

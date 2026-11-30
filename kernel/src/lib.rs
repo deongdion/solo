@@ -1208,19 +1208,29 @@ impl Kernel {
         *self.missing_files.entry(path.to_string()).or_insert(0) += 1;
     }
 
-    /// `/proc/self/maps` text for the current memory map.
-    fn proc_maps(&self, memory: &machine::Memory) -> String {
-        let is64 = memory.address_bits() > 32;
+    /// The device-realistic path a loaded library maps from: bionic and framework libraries live in
+    /// the system image, everything else the app loaded sits in its own install directory. This is
+    /// what `/proc/self/maps`, `dladdr` and `dl_iterate_phdr` report on a device — never the
+    /// emulator's host filesystem path (on Windows a `C:\...` path, an obvious tell, and a path the
+    /// guest cannot open).
+    pub fn guest_library_path(&self, basename: &str, is64: bool) -> String {
         let (sys_dir, abi) = if is64 { ("/system/lib64", "arm64-v8a") } else { ("/system/lib", "armeabi-v7a") };
-        // Bionic and framework libraries live in the system image; everything else the app loaded
-        // sits in its own install directory, as on a device.
-        let system: &[&str] = &[
+        const SYSTEM_LIBRARIES: &[&str] = &[
             "libc.so", "libm.so", "libdl.so", "liblog.so", "libz.so", "libstdc++.so", "libc++.so",
             "libc++_shared.so", "libandroid.so", "libjnigraphics.so", "libEGL.so", "libGLESv1_CM.so",
             "libGLESv2.so", "libGLESv3.so", "libOpenSLES.so", "libOpenMAXAL.so", "libmediandk.so",
             "libnativewindow.so", "libcutils.so", "libutils.so", "libbinder.so", "libcrypto.so", "libssl.so",
         ];
-        let app_dir = format!("/data/app/{}-1/lib/{abi}", self.config.package);
+        if SYSTEM_LIBRARIES.contains(&basename) {
+            format!("{sys_dir}/{basename}")
+        } else {
+            format!("/data/app/{}-1/lib/{abi}/{basename}", self.config.package)
+        }
+    }
+
+    /// `/proc/self/maps` text for the current memory map.
+    fn proc_maps(&self, memory: &machine::Memory) -> String {
+        let is64 = memory.address_bits() > 32;
         // A stable nonzero inode per path so the same file reads the same across regions.
         let inode = |path: &str| -> u64 {
             let mut h: u64 = 1469598103934665603;
@@ -1245,8 +1255,7 @@ impl Kernel {
                 m.label.as_str(),
             );
             let (path, dev, ino, offset) = if label.ends_with(".so") {
-                let dir = if system.contains(&label) { sys_dir.to_string() } else { app_dir.clone() };
-                let full = format!("{dir}/{label}");
+                let full = self.guest_library_path(label, is64);
                 let start = *lib_start.entry(full.clone()).or_insert(m.start);
                 (full.clone(), "fe:00", inode(&full), m.start - start)
             } else if label == "[trampoline]" {
@@ -1297,5 +1306,37 @@ Uid:	{uid}	{uid}	{uid}	{uid}
 
     pub fn brk_base(&self) -> u64 {
         self.brk_base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guest_library_paths_are_device_paths_never_host_paths() {
+        let config = Config { package: "net.kernys.aooni".into(), ..Default::default() };
+        let kernel = Kernel::new(config, crate::vfs::Vfs::new(None), 0, 0x1000, 0x2000);
+        // System libraries resolve under the system image.
+        assert_eq!(kernel.guest_library_path("libc.so", true), "/system/lib64/libc.so");
+        assert_eq!(kernel.guest_library_path("libc.so", false), "/system/lib/libc.so");
+        // Everything else sits in the app's own install directory, per ABI.
+        assert_eq!(
+            kernel.guest_library_path("libqarantat.so", true),
+            "/data/app/net.kernys.aooni-1/lib/arm64-v8a/libqarantat.so"
+        );
+        assert_eq!(
+            kernel.guest_library_path("libqarantat.so", false),
+            "/data/app/net.kernys.aooni-1/lib/armeabi-v7a/libqarantat.so"
+        );
+        // The result is always an absolute guest path, never a host path (no Windows drive, no
+        // backslash) — what dladdr, dl_iterate_phdr and /proc/self/maps report on a device.
+        for p in [
+            kernel.guest_library_path("libc.so", true),
+            kernel.guest_library_path("libqarantat.so", true),
+        ] {
+            assert!(p.starts_with('/'), "{p}");
+            assert!(!p.contains('\\') && !p.contains(':'), "host path leaked: {p}");
+        }
     }
 }
