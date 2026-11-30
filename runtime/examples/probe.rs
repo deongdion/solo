@@ -37,6 +37,12 @@ fn main() {
     // PROBE_SYSCALLS traces every guest syscall (name, args, PC): the way to see what a library did
     // right before it aborted, since a bare "killed by signal N" names neither the call nor the PC.
     options.kernel.trace_syscalls = std::env::var("PROBE_SYSCALLS").is_ok();
+    // PROBE_PACKAGE sets the app's package/process name, which a protector that validates its own
+    // load path (/data/app/<package>-1/...) keys on; the default placeholder trips such a check.
+    if let Ok(pkg) = std::env::var("PROBE_PACKAGE") {
+        options.kernel.process_name = pkg.clone();
+        options.kernel.package = pkg;
+    }
     options.budget = 2_000_000_000;
     let record_and_continue = std::env::var("PROBE_ZERO").is_ok();
     let mut emu = Emulator::new(options).expect("emulator");
