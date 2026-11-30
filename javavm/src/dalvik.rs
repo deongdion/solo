@@ -13,9 +13,10 @@
 //! new-instance, array-length, new-array of any element type and the full aget/aput and iget/iput
 //! families (int/wide/object/boolean/byte/char/short), const-string, sget/sput with an automatic
 //! `<clinit>`, throw/move-exception with the code item's try/catch table, goto(/16/32),
-//! packed/sparse-switch, filled-new-array, invoke-*/range, and return(-wide/-object/-void). An
-//! unsupported opcode stops with an error naming it (array index and null-reference faults are
-//! still fatal rather than catchable Java exceptions).
+//! packed/sparse-switch, filled-new-array, invoke-*/range, and return(-wide/-object/-void). A null
+//! dereference and an out-of-range array index raise a catchable `NullPointerException` /
+//! `ArrayIndexOutOfBoundsException` that the code item's try/catch table can handle. An unsupported
+//! opcode stops with an error naming it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -115,6 +116,10 @@ pub trait Runtime {
     /// `Ljava/lang/IllegalStateException;`), for matching a `catch`.
     fn instance_of(&mut self, obj: ObjectId, class_descriptor: &str) -> bool;
     fn new_instance(&mut self, class: &str) -> std::result::Result<ObjectId, String>;
+    /// A new exception object of `class` (a descriptor-free name such as
+    /// `java/lang/NullPointerException`) carrying `message`, for a fault the interpreter raises (a
+    /// null dereference or an out-of-range array index) so a `catch` in the dex can handle it.
+    fn new_throwable(&mut self, class: &str, message: &str) -> ObjectId;
     /// A new array of `len` default elements. `ty` is the array type descriptor (`[B`, `[I`,
     /// `[Ljava/lang/String;`, `[[I`); the element type picks the backing storage.
     fn new_array(&mut self, ty: &str, len: i32) -> std::result::Result<ObjectId, String>;
@@ -213,6 +218,17 @@ impl<'a> Interpreter<'a> {
             }
         }
         None
+    }
+
+    /// Raises a runtime fault (a null dereference or an out-of-range index) as a Java exception: it
+    /// builds the exception and either returns the catch handler's address with the bound exception,
+    /// or, when no `try` in this method covers `pc`, propagates it as `Thrown` to the caller.
+    fn fault(&mut self, code: &crate::dex::Code, pc: usize, class: &str, message: &str) -> Result<(usize, ObjectId)> {
+        let exc = self.rt.new_throwable(class, message);
+        match self.find_handler(code, pc, exc) {
+            Some(addr) => Ok((addr as usize, exc)),
+            None => Err(DalvikError::Thrown(exc)),
+        }
     }
 
     fn run(&mut self, code: &crate::dex::Code, args: &[Slot]) -> Result<Option<Slot>> {
@@ -361,7 +377,15 @@ impl<'a> Interpreter<'a> {
                 }
                 0x21 => {
                     // array-length vA, vB
-                    let array = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("array-length of null".into()))?;
+                    let array = match get(&regs, b_nib)?.obj(b_nib)? {
+                        Some(a) => a,
+                        None => {
+                            let (addr, exc) = self.fault(code, pc, "java/lang/NullPointerException", "array-length on a null array")?;
+                            caught = Some(exc);
+                            pc = addr;
+                            continue;
+                        }
+                    };
                     let len = self.rt.array_length(array).map_err(DalvikError::Runtime)?;
                     set(&mut regs, a_nib, Slot::Int(len))?;
                     pc += 1;
@@ -454,8 +478,23 @@ impl<'a> Interpreter<'a> {
                 // aget / -wide / -object / -boolean / -byte / -char / -short vAA, vBB, vCC (23x)
                 0x44..=0x4a => {
                     let array_reg = (insns[pc + 1] & 0xff) as u32;
-                    let array = get(&regs, array_reg)?.obj(array_reg)?.ok_or_else(|| DalvikError::Runtime("aget on null".into()))?;
+                    let array = match get(&regs, array_reg)?.obj(array_reg)? {
+                        Some(a) => a,
+                        None => {
+                            let (addr, exc) = self.fault(code, pc, "java/lang/NullPointerException", "aget on a null array")?;
+                            caught = Some(exc);
+                            pc = addr;
+                            continue;
+                        }
+                    };
                     let index = geti(&regs, (insns[pc + 1] >> 8) as u32)?;
+                    let len = self.rt.array_length(array).map_err(DalvikError::Runtime)?;
+                    if index < 0 || index >= len {
+                        let (addr, exc) = self.fault(code, pc, "java/lang/ArrayIndexOutOfBoundsException", &format!("length={len}; index={index}"))?;
+                        caught = Some(exc);
+                        pc = addr;
+                        continue;
+                    }
                     let slot = self.rt.aget(array, index).map_err(DalvikError::Runtime)?;
                     match slot {
                         Slot::Wide(w) => setw(&mut regs, aa, w)?,
@@ -467,8 +506,23 @@ impl<'a> Interpreter<'a> {
                 0x4b..=0x51 => {
                     let value = if op == 0x4c { Slot::Wide(getw(&regs, aa)?) } else { get(&regs, aa)? };
                     let array_reg = (insns[pc + 1] & 0xff) as u32;
-                    let array = get(&regs, array_reg)?.obj(array_reg)?.ok_or_else(|| DalvikError::Runtime("aput on null".into()))?;
+                    let array = match get(&regs, array_reg)?.obj(array_reg)? {
+                        Some(a) => a,
+                        None => {
+                            let (addr, exc) = self.fault(code, pc, "java/lang/NullPointerException", "aput on a null array")?;
+                            caught = Some(exc);
+                            pc = addr;
+                            continue;
+                        }
+                    };
                     let index = geti(&regs, (insns[pc + 1] >> 8) as u32)?;
+                    let len = self.rt.array_length(array).map_err(DalvikError::Runtime)?;
+                    if index < 0 || index >= len {
+                        let (addr, exc) = self.fault(code, pc, "java/lang/ArrayIndexOutOfBoundsException", &format!("length={len}; index={index}"))?;
+                        caught = Some(exc);
+                        pc = addr;
+                        continue;
+                    }
                     self.rt.aput(array, index, value).map_err(DalvikError::Runtime)?;
                     pc += 2;
                 }
@@ -482,7 +536,15 @@ impl<'a> Interpreter<'a> {
                 }
                 // iget / -wide / -object / -boolean / -byte / -char / -short vA, vB, field@CCCC (22c)
                 0x52..=0x58 => {
-                    let obj = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("iget on null".into()))?;
+                    let obj = match get(&regs, b_nib)?.obj(b_nib)? {
+                        Some(o) => o,
+                        None => {
+                            let (addr, exc) = self.fault(code, pc, "java/lang/NullPointerException", "iget on a null reference")?;
+                            caught = Some(exc);
+                            pc = addr;
+                            continue;
+                        }
+                    };
                     let (_, field, ty) = self.dex.field_ref(insns[pc + 1] as u32)?;
                     let (field, ty) = (field.to_string(), ty.to_string());
                     let slot = self.rt.iget(obj, &field, &ty).map_err(DalvikError::Runtime)?;
@@ -495,7 +557,15 @@ impl<'a> Interpreter<'a> {
                 // iput / -wide / -object / -boolean / -byte / -char / -short vA, vB, field@CCCC (22c)
                 0x59..=0x5f => {
                     let value = if op == 0x5a { Slot::Wide(getw(&regs, a_nib)?) } else { get(&regs, a_nib)? };
-                    let obj = get(&regs, b_nib)?.obj(b_nib)?.ok_or_else(|| DalvikError::Runtime("iput on null".into()))?;
+                    let obj = match get(&regs, b_nib)?.obj(b_nib)? {
+                        Some(o) => o,
+                        None => {
+                            let (addr, exc) = self.fault(code, pc, "java/lang/NullPointerException", "iput on a null reference")?;
+                            caught = Some(exc);
+                            pc = addr;
+                            continue;
+                        }
+                    };
                     let (_, field, ty) = self.dex.field_ref(insns[pc + 1] as u32)?;
                     let (field, ty) = (field.to_string(), ty.to_string());
                     self.rt.iput(obj, &field, value, &ty).map_err(DalvikError::Runtime)?;
@@ -1017,6 +1087,9 @@ mod tests {
             let c = self.vm.class(internal);
             Ok(self.vm.new_object(c))
         }
+        fn new_throwable(&mut self, class: &str, message: &str) -> ObjectId {
+            self.vm.new_throwable(class, Some(message))
+        }
         fn iget(&mut self, obj: ObjectId, field: &str, ty: &str) -> std::result::Result<Slot, String> {
             Ok(vm_iget(&self.vm, obj, field, ty))
         }
@@ -1213,5 +1286,20 @@ mod tests {
         // wide6(10) calls plus6 with six consecutive registers (invoke-static/range):
         // 10+11+12+13+14+15 = 75.
         assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "wide6", &[Slot::Int(10)]).unwrap(), Some(Slot::Int(75))));
+    }
+
+    #[test]
+    fn catches_null_and_bounds_faults() {
+        let Some(dex) = plugin() else {
+            return;
+        };
+        let mut rt = runtime();
+        let data = rt.vm.new_bytes(&[1, 2, 3]);
+        rt.vm.pin(data);
+        let mut interp = Interpreter::new(&dex, &mut rt);
+        // A null array's length raises a NullPointerException the dex catches -> 42.
+        assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "catchNpe", &[Slot::Obj(None)]).unwrap(), Some(Slot::Int(42))));
+        // An out-of-range read raises a catchable ArrayIndexOutOfBoundsException -> 7.
+        assert!(matches!(interp.call_static("Lplugin/Orchestrator;", "catchAioobe", &[Slot::Obj(Some(data))]).unwrap(), Some(Slot::Int(7))));
     }
 }

@@ -195,6 +195,17 @@ fn run(arch: Arch) {
     // wide6(10): a six-argument call compiles to invoke-static/range. 10+11+12+13+14+15 = 75.
     let w6 = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "wide6", &[Value::Int(10)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
     assert_eq!(w6.unwrap().as_i32(), 75);
+
+    // catchNpe(null): array-length on a null array raises a NullPointerException the dex catches ->
+    // 42 (a fault turned into a catchable Java exception, not a hard stop).
+    let npe = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "catchNpe", &[Value::from_object(None)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(npe.unwrap().as_i32(), 42);
+
+    // catchAioobe([1,2,3]): data[100] raises a catchable ArrayIndexOutOfBoundsException -> 7.
+    let data = emu.vm.new_bytes(&[1, 2, 3]);
+    emu.vm.pin(data);
+    let aioobe = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "catchAioobe", &[Value::Object(data)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(aioobe.unwrap().as_i32(), 7);
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a
@@ -225,6 +236,47 @@ fn from_memory(arch: Arch) {
     let dex = emu.load_dex(buf, dex_bytes.len()).expect("parse dex from guest memory");
     let r = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "sign", &[Value::Int(5)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
     assert_eq!(r.unwrap().as_i32(), 31964946);
+}
+
+/// The dex's native is bound at load time by `JNI_OnLoad` through `RegisterNatives` (libpluginreg.so)
+/// instead of an exported `Java_` symbol (libplugin.so) — the way a protected library really binds.
+/// Running `JNI_OnLoad`, then the dex, proves the interpreter's native out-calls resolve a
+/// RegisterNatives binding, not only a `Java_` export.
+fn via_register_natives(arch: Arch) {
+    let dir = if arch == Arch::Arm64 { "arm64" } else { "arm32" };
+    let lib = root().join("bench/dex").join(dir).join("libpluginreg.so");
+    if !lib.is_file() {
+        eprintln!("bench/dex/libpluginreg.so not built; skipped");
+        return;
+    }
+    let mut options = Options::new(arch);
+    options.backend = common::backend();
+    options.kernel.echo_output = false;
+    options.budget = 200_000_000;
+    options.library_dirs = vec![lib.parent().unwrap().to_path_buf()];
+    let mut emu = Emulator::new(options).unwrap();
+    // load_and_init runs JNI_OnLoad, which binds doCommand through RegisterNatives.
+    emu.load_and_init("libpluginreg.so").unwrap_or_else(|e| panic!("load/init libpluginreg: {e}\n{}", emu.summary()));
+    let natives = emu.registered_natives();
+    assert!(
+        natives.iter().any(|(c, m, _)| c == "plugin/Orchestrator" && m.starts_with("doCommand")),
+        "doCommand was not bound by RegisterNatives: {natives:?}"
+    );
+    // The same orchestration as `run`, now driving a RegisterNatives-bound native.
+    let bytes = std::fs::read(root().join("bench/dex/plugin.dex")).unwrap();
+    let dex = Dex::parse(&bytes).unwrap();
+    let r = emu.run_dex_static(&dex, "Lplugin/Orchestrator;", "sign", &[Value::Int(5)]).unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()));
+    assert_eq!(r.unwrap().as_i32(), 31964946, "dex driven through a RegisterNatives-bound native");
+}
+
+#[test]
+fn plugin_via_register_natives_arm64() {
+    via_register_natives(Arch::Arm64);
+}
+
+#[test]
+fn plugin_via_register_natives_arm32() {
+    via_register_natives(Arch::Arm32);
 }
 
 #[test]

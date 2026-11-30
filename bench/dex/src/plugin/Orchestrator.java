@@ -188,6 +188,25 @@ public class Orchestrator {
         return plus6(n, n + 1, n + 2, n + 3, n + 4, n + 5);
     }
 
+    // A null array dereference: the interpreter must raise a NullPointerException the dex catches,
+    // not a hard failure.
+    public static int catchNpe(int[] a) {
+        try {
+            return a.length;
+        } catch (NullPointerException e) {
+            return 42;
+        }
+    }
+
+    // An out-of-range array read: a catchable ArrayIndexOutOfBoundsException.
+    public static int catchAioobe(byte[] data) {
+        try {
+            return data[100];
+        } catch (ArrayIndexOutOfBoundsException e) {
+            return 7;
+        }
+    }
+
     // Sparse, non-contiguous keys compile to sparse-switch.
     public static int classify(int n) {
         switch (n) {

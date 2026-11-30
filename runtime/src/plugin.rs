@@ -83,6 +83,10 @@ impl Runtime for EmuRuntime<'_> {
         let id = self.emu.vm.new_object(cls);
         Ok(self.pin(id))
     }
+    fn new_throwable(&mut self, class: &str, message: &str) -> ObjectId {
+        let id = self.emu.vm.new_throwable(class, Some(message));
+        self.pin(id)
+    }
     fn iget(&mut self, obj: ObjectId, field: &str, ty: &str) -> Result<Slot, String> {
         Ok(javavm::dalvik::vm_iget(&self.emu.vm, obj, field, ty))
     }
