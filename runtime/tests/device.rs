@@ -44,6 +44,36 @@ fn property(emu: &mut Emulator, libc: usize, name: &str) -> String {
     String::from_utf8(got).unwrap()
 }
 
+/// `__system_property_find(name)` then `__system_property_read(pi, name, value)`: the lower-level
+/// public path that skips `__system_property_get`. Returns the (name, value) `read` decodes from
+/// the `prop_info`, or `None` when `find` reports the property unset. Also checks the `prop_info`'s
+/// own fields, so a caller that walks the struct directly (bypassing `read`) sees the same value.
+fn property_via_find(emu: &mut Emulator, libc: usize, name: &str) -> Option<(String, String)> {
+    let malloc = emu.symbol(libc, "malloc").unwrap();
+    let name_ptr = emu.call(malloc, &[256]).unwrap();
+    let mut bytes = name.as_bytes().to_vec();
+    bytes.push(0);
+    emu.cpu.memory_mut().write(name_ptr, &bytes).unwrap();
+    let find = emu.symbol(libc, "__system_property_find").unwrap();
+    let pi = emu.call(find, &[name_ptr]).unwrap();
+    if pi == 0 {
+        return None;
+    }
+    // The struct exposes bionic's layout: value at offset 4, its length in the serial's high bits.
+    let serial = emu.cpu.memory().read_u32(pi).unwrap();
+    let direct = emu.cpu.memory().read_cstr(pi + 4, 128).unwrap();
+    assert_eq!((serial >> 24) as usize, direct.len(), "serial length matches the value");
+    let name_out = emu.call(malloc, &[256]).unwrap();
+    let value_out = emu.call(malloc, &[128]).unwrap();
+    let read = emu.symbol(libc, "__system_property_read").unwrap();
+    let len = emu.call(read, &[pi, name_out, value_out]).unwrap();
+    let got_name = String::from_utf8(emu.cpu.memory().read_cstr(name_out, 256).unwrap()).unwrap();
+    let got_value = String::from_utf8(emu.cpu.memory().read_cstr(value_out, 128).unwrap()).unwrap();
+    assert_eq!(len as usize, got_value.len(), "read returns the value length");
+    assert_eq!(got_value.as_bytes(), &direct[..], "read and a direct field read agree");
+    Some((got_name, got_value))
+}
+
 /// Reads a vfs file through open/read (the path the guest takes to /proc/cpuinfo).
 fn read_file(emu: &mut Emulator, libc: usize, path: &str) -> String {
     let malloc = emu.symbol(libc, "malloc").unwrap();
@@ -96,6 +126,14 @@ fn run(arch: Arch) {
         "missing property not reported: {:?}",
         summary.missing_properties
     );
+
+    // The same values through the lower-level find/read path (and a direct read of the prop_info's
+    // fields), which a plugin uses to skip a hook that only covers __system_property_get.
+    assert_eq!(property_via_find(&mut emu, libc, "ro.product.model"), Some(("ro.product.model".to_string(), "Nexus 5X".to_string())));
+    assert_eq!(property_via_find(&mut emu, libc, "ro.build.version.sdk"), Some(("ro.build.version.sdk".to_string(), "23".to_string())));
+    // An unset property: find reports it absent (and records it as missing).
+    assert_eq!(property_via_find(&mut emu, libc, "ro.also.nonexistent"), None);
+    assert!(emu.summary().missing_properties.iter().any(|(k, _)| k == "ro.also.nonexistent"));
 
     // Opening a file that does not exist is also recorded.
     let _ = read_or_fail(&mut emu, libc, "/data/data/com.example/does_not_exist");

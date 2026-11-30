@@ -219,6 +219,13 @@ impl Emulator {
         self.host.error = message;
     }
 
+    /// Writes `bytes` into the host data region and returns their guest address. For a hook that
+    /// must hand the guest a small structure of its own (such as a synthetic `prop_info`); the
+    /// region is bounded, so this is for a handful of allocations per run, not a general heap.
+    pub(crate) fn host_alloc(&mut self, bytes: &[u8]) -> Result<u64, Error> {
+        self.host.alloc(self.cpu.as_mut(), bytes)
+    }
+
     pub(crate) fn host_call(&mut self, function: &HostFunction) -> Result<u64, Error> {
         match function {
             HostFunction::Dlopen | HostFunction::AndroidDlopenExt => {
