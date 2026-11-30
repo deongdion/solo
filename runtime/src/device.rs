@@ -33,6 +33,7 @@ impl Emulator {
     pub fn install_device_profile(&mut self, libc: usize, profile: Profile) -> Result<(), Error> {
         let arch = self.profile_arch();
         self.kernel.vfs.add_file("/proc/cpuinfo", profile.cpuinfo(arch).into_bytes());
+        self.kernel.vfs.add_file("/proc/stat", profile.stat().into_bytes());
         let profile = Arc::new(profile);
         self.profile = Some(profile.clone());
 

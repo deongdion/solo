@@ -178,6 +178,35 @@ impl Profile {
         out
     }
 
+    /// `/proc/stat` for this device: the aggregate `cpu` line, one `cpu0..` line per core (the same
+    /// core count as `/proc/cpuinfo`), and the counters libc and a fingerprinting SDK read (`btime`
+    /// is the boot epoch). The numbers are a plausible, stable snapshot, not live counters.
+    pub fn stat(&self) -> String {
+        let cores = 6; // kept in step with cpuinfo()
+        // A device up for a while: fixed jiffies so repeated reads agree.
+        let (user, nice, system, idle, iowait, irq, softirq) = (120_354u64, 3_210, 64_872, 2_451_903, 18_204, 0, 9_132);
+        let mut out = String::new();
+        let cpu_line = |out: &mut String, label: &str, scale: u64| {
+            let _ = writeln!(
+                out,
+                "{label} {} {} {} {} {} {} {} 0 0 0",
+                user / scale,
+                nice / scale,
+                system / scale,
+                idle / scale,
+                iowait / scale,
+                irq,
+                softirq / scale,
+            );
+        };
+        cpu_line(&mut out, "cpu ", 1);
+        for core in 0..cores {
+            cpu_line(&mut out, &format!("cpu{core}"), cores);
+        }
+        out.push_str("intr 73820154 0 0 0\nctxt 132894471\nbtime 1700000000\nprocesses 28471\nprocs_running 1\nprocs_blocked 0\n");
+        out
+    }
+
     /// Contradictions and emulator tells. Empty means the profile looks like a real device.
     pub fn check(&self, arch: Arch) -> Vec<Inconsistency> {
         let mut out = Vec::new();
@@ -310,6 +339,11 @@ mod tests {
             assert!(p.getprop().contains("[ro.build.id]: [MDA89E]"));
             assert!(p.cpuinfo(arch).contains("Hardware\t: Qualcomm"));
             assert_eq!(p.cpuinfo(arch).matches("processor\t:").count(), 6);
+            // /proc/stat: the aggregate line, one per core (same count as cpuinfo), and btime.
+            let stat = p.stat();
+            assert!(stat.starts_with("cpu  "), "{stat}");
+            assert_eq!(stat.lines().filter(|l| l.starts_with("cpu") && !l.starts_with("cpu ")).count(), 6);
+            assert!(stat.contains("\nbtime "), "{stat}");
         }
     }
 

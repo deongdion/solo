@@ -117,6 +117,13 @@ fn run(arch: Arch) {
     let status = read_file(&mut emu, libc, "/proc/self/status");
     assert!(status.contains("TracerPid:\t0"), "{status}");
 
+    // /proc/stat exists (libc and jemalloc read it) and is consistent with the CPU info: the
+    // aggregate line, one cpuN line per core, and a boot time.
+    let stat = read_file(&mut emu, libc, "/proc/stat");
+    assert!(stat.starts_with("cpu  "), "{stat}");
+    assert_eq!(stat.lines().filter(|l| l.starts_with("cpu") && !l.starts_with("cpu ")).count(), 6, "{stat}");
+    assert!(stat.contains("\nbtime "), "{stat}");
+
     // /proc/self/maps reads like a device, not an emulator: libc under an absolute system path,
     // a nonzero inode, no bare soname and no emulator-internal "[host...]" label leaked.
     let maps = read_file(&mut emu, libc, "/proc/self/maps");
