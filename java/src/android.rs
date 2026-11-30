@@ -112,6 +112,12 @@ pub(crate) fn static_call(vm: &mut Vm, call: &Call, key: &str) -> JResult<Option
     Ok(match (call.class, key) {
         ("android/os/Debug", "isDebuggerConnected()Z") => Some(Value::Boolean(false)),
         ("java/util/UUID", "randomUUID()Ljava/util/UUID;") => Some(Value::Object(new_uuid(vm))),
+        // The process-wide Application without a passed Context (what native code uses to reach the
+        // framework when it holds no reference, e.g. SQLCipher's JNI_OnLoad). A plain Application is
+        // a Context, so the getApplicationContext/getSystemService chain on it already works.
+        ("android/app/ActivityThread", "currentApplication()Landroid/app/Application;") => {
+            Some(plain(vm, "android/app/Application"))
+        }
         ("android/provider/Settings$Secure", "getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;")
         | ("android/provider/Settings$System", "getString(Landroid/content/ContentResolver;Ljava/lang/String;)Ljava/lang/String;") => {
             let name = text(vm, 1).unwrap_or_default();
@@ -146,6 +152,35 @@ pub(crate) fn instance(vm: &mut Vm, call: &Call, this: javavm::ObjectId, key: &s
         "getPackageManager()Landroid/content/pm/PackageManager;" => Some(plain(vm, "android/content/pm/PackageManager")),
         "getApplicationContext()Landroid/content/Context;" | "getBaseContext()Landroid/content/Context;" => Some(Value::Object(this)),
         "getContentResolver()Ljava/lang/Object;" => Some(plain(vm, "android/content/ContentResolver")),
+        // Context's private-storage directories, built on the app data dir (`vm.app_data_dir`, the
+        // same package `/proc/self/maps` names), so the path a library resolves here and then opens
+        // is the one the VFS serves. All return a `java.io.File`.
+        "getDataDir()Ljava/io/File;" => Some(Value::Object(crate::io::new_file(vm, &vm.app_data_dir.clone()))),
+        "getCacheDir()Ljava/io/File;" => Some(context_dir(vm, "cache")),
+        "getCodeCacheDir()Ljava/io/File;" => Some(context_dir(vm, "code_cache")),
+        "getFilesDir()Ljava/io/File;" => Some(context_dir(vm, "files")),
+        "getNoBackupFilesDir()Ljava/io/File;" => Some(context_dir(vm, "no_backup")),
+        "getExternalCacheDir()Ljava/io/File;" => Some(external_dir(vm, "cache")),
+        "getExternalFilesDir(Ljava/lang/String;)Ljava/io/File;" => {
+            let sub = text(vm, 0);
+            Some(external_dir(vm, &sub.map_or_else(|| "files".to_string(), |t| if t.is_empty() { "files".to_string() } else { format!("files/{t}") })))
+        }
+        "getDir(Ljava/lang/String;I)Ljava/io/File;" => {
+            let name = text(vm, 0).unwrap_or_default();
+            Some(context_dir(vm, &format!("app_{name}")))
+        }
+        "getDatabasePath(Ljava/lang/String;)Ljava/io/File;" => {
+            let name = text(vm, 0).unwrap_or_default();
+            Some(context_dir(vm, &format!("databases/{name}")))
+        }
+        "getPackageName()Ljava/lang/String;" => {
+            let pkg = vm.app_data_dir.rsplit('/').next().unwrap_or("com.example.app").to_string();
+            Some(new_string(vm, &pkg))
+        }
+        "getPackageCodePath()Ljava/lang/String;" | "getPackageResourcePath()Ljava/lang/String;" => {
+            let pkg = vm.app_data_dir.rsplit('/').next().unwrap_or("com.example.app").to_string();
+            Some(new_string(vm, &format!("/data/app/{pkg}-1/base.apk")))
+        }
         "checkSelfPermission(Ljava/lang/String;)I"
         | "checkCallingOrSelfPermission(Ljava/lang/String;)I"
         | "checkPermission(Ljava/lang/String;II)I" => Some(Value::Int(-1)), // PackageManager.PERMISSION_DENIED
@@ -170,6 +205,19 @@ pub(crate) fn instance(vm: &mut Vm, call: &Call, this: javavm::ObjectId, key: &s
         }
         _ => None,
     })
+}
+
+/// A `File` for an app private-storage subdirectory under `vm.app_data_dir`.
+fn context_dir(vm: &mut Vm, sub: &str) -> Value {
+    let path = format!("{}/{sub}", vm.app_data_dir);
+    Value::Object(crate::io::new_file(vm, &path))
+}
+
+/// A `File` for an app directory on external storage.
+fn external_dir(vm: &mut Vm, sub: &str) -> Value {
+    let pkg = vm.app_data_dir.rsplit('/').next().unwrap_or("com.example.app").to_string();
+    let path = format!("/storage/emulated/0/Android/data/{pkg}/{sub}");
+    Value::Object(crate::io::new_file(vm, &path))
 }
 
 /// A plain object of a named class.

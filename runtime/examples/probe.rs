@@ -35,6 +35,7 @@ fn main() {
     options.kernel.echo_output = false;
     options.kernel.trace_files = std::env::var("PROBE_TRACE").is_ok();
     options.budget = 2_000_000_000;
+    let record_and_continue = std::env::var("PROBE_ZERO").is_ok();
     let mut emu = Emulator::new(options).expect("emulator");
 
     // libc first so the target's libc imports resolve; its own init runs here too.
@@ -54,6 +55,11 @@ fn main() {
 
     let name = target.file_name().unwrap().to_string_lossy().into_owned();
     println!("== probing {name} ({arch:?}) ==");
+    if record_and_continue {
+        // Enumerate the whole framework callback surface in one run instead of stopping at the first
+        // gap: every unanswered callback is recorded and returns zero, then listed in the summary.
+        emu.vm.policy = javavm::UnhandledPolicy::Zero;
+    }
     match emu.load_and_init(&name) {
         Ok((m, ver)) => println!("loaded module {m}, JNI_OnLoad version {ver:?}"),
         Err(e) => println!("load/init stopped: {e}"),

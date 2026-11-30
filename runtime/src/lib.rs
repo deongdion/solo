@@ -272,6 +272,9 @@ impl Emulator {
         ] {
             emulator.vm.system_properties.insert(key.to_string(), value.to_string());
         }
+        // The app's data directory, from the same package `/proc/self/maps` uses, so the framework
+        // models (`Context.getCacheDir`, ...) and the file system name one app.
+        emulator.vm.app_data_dir = format!("/data/user/0/{}", emulator.kernel.config.package);
         emulator.setup(&options.env)?;
         emulator.install_jni()?;
         if options.java_models {

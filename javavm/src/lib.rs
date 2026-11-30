@@ -240,6 +240,10 @@ pub struct Vm {
     /// Android system properties (`ro.*`, ...) from the installed device profile, so the Android
     /// framework models (`Build`, `Settings`) answer from the same device the native code sees.
     pub device_properties: HashMap<String, String>,
+    /// The app's private data directory (`/data/user/0/<package>`), which `Context.getCacheDir`,
+    /// `getFilesDir` and the rest build their paths on. Set by the embedder from the same package
+    /// `/proc/self/maps` uses, so the framework and the file system describe one app.
+    pub app_data_dir: String,
     /// Monotonic counter behind `UUID.randomUUID` and other per-call identity values, so a given
     /// device produces a reproducible sequence. Per-Vm (not a process global) so parallel
     /// emulators and test ordering never contaminate each other; a fork continues the stream.
@@ -282,6 +286,7 @@ impl Vm {
             clock: self.clock.clone(),
             system_properties: self.system_properties.clone(),
             device_properties: self.device_properties.clone(),
+            app_data_dir: self.app_data_dir.clone(),
             uuid_tick: self.uuid_tick,
         })
     }
@@ -320,6 +325,7 @@ impl Vm {
             clock: device::Clock::default(),
             system_properties: HashMap::new(),
             device_properties: HashMap::new(),
+            app_data_dir: "/data/user/0/com.example.app".to_string(),
             uuid_tick: 0,
         };
         // java/lang/Class must exist before any Class object can be made.

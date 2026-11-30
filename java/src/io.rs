@@ -22,6 +22,30 @@ struct Gzip {
     finished: bool,
 }
 
+/// A `java.io.File`'s abstract pathname. The model answers the path, name and existence queries;
+/// the directory it names is served by the VFS (the runtime maps the app data dir), so native code
+/// that resolves a cache/files directory and then opens it sees one coherent device path.
+#[derive(Clone)]
+pub(crate) struct File(String);
+
+/// A `File` for an absolute device path.
+pub(crate) fn new_file(vm: &mut Vm, path: &str) -> ObjectId {
+    vm.new_host_object("java/io/File", Box::new(File(path.to_string())))
+}
+
+/// `File(parent, child)` / `File(String)`: joins and normalizes like the JDK (single separators, no
+/// trailing slash), enough for the paths native code builds under a directory it was handed.
+fn join_path(parts: &[&str]) -> String {
+    let mut out = String::new();
+    for part in parts.iter().filter(|p| !p.is_empty()) {
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        out.push_str(part.trim_end_matches('/'));
+    }
+    out
+}
+
 /// The bytes of a `write` argument: `write([B)`, `write([BII)`, or `write(I)`.
 fn written(vm: &Vm, call: &Call, key: &str) -> Option<Vec<u8>> {
     let a = call.args;
@@ -47,6 +71,17 @@ pub(crate) fn instance(vm: &mut Vm, call: &Call, this: ObjectId, key: &str) -> J
                     return Err(crate::throw(vm, "java/lang/NullPointerException", "out"));
                 };
                 Data::Host(Box::new(Gzip { target, buf: Vec::new(), finished: false }))
+            }
+            ("java/io/File", _) => {
+                let str_arg = |i: usize| call.args.get(i).and_then(|v| v.object()).and_then(|o| vm.string(o));
+                let file_arg = |i: usize| call.args.get(i).and_then(|v| v.object()).and_then(|o| vm.host_data::<File>(o)).map(|f| f.0.clone());
+                let path = match key {
+                    "<init>(Ljava/lang/String;)V" => str_arg(0).unwrap_or_default(),
+                    "<init>(Ljava/lang/String;Ljava/lang/String;)V" => join_path(&[&str_arg(0).unwrap_or_default(), &str_arg(1).unwrap_or_default()]),
+                    "<init>(Ljava/io/File;Ljava/lang/String;)V" => join_path(&[&file_arg(0).unwrap_or_default(), &str_arg(1).unwrap_or_default()]),
+                    _ => return Ok(None),
+                };
+                Data::Host(Box::new(File(path)))
             }
             _ => return Ok(None),
         };
@@ -75,6 +110,27 @@ pub(crate) fn instance(vm: &mut Vm, call: &Call, this: ObjectId, key: &str) -> J
                 Value::Object(vm.new_string(&text))
             }
             "flush()V" | "close()V" => Value::Void,
+            _ => return Ok(None),
+        }));
+    }
+
+    if let Some(file) = vm.host_data::<File>(this) {
+        let path = file.0.clone();
+        return Ok(Some(match key {
+            "getPath()Ljava/lang/String;"
+            | "getAbsolutePath()Ljava/lang/String;"
+            | "getCanonicalPath()Ljava/lang/String;"
+            | "toString()Ljava/lang/String;" => Value::Object(vm.new_string(&path)),
+            "getName()Ljava/lang/String;" => Value::Object(vm.new_string(path.rsplit('/').next().unwrap_or(&path))),
+            "getParent()Ljava/lang/String;" => match path.rsplit_once('/') {
+                Some((parent, _)) if !parent.is_empty() => Value::Object(vm.new_string(parent)),
+                Some(_) => Value::Object(vm.new_string("/")),
+                None => Value::Null,
+            },
+            // The app's own directories exist and are writable on a device; the VFS serves them.
+            "exists()Z" | "isDirectory()Z" | "canRead()Z" | "canWrite()Z" | "mkdirs()Z" | "mkdir()Z" => Value::Boolean(true),
+            "isFile()Z" | "isAbsolute()Z" | "delete()Z" => Value::Boolean(key == "isAbsolute()Z" && path.starts_with('/')),
+            "length()J" | "getFreeSpace()J" | "getUsableSpace()J" | "getTotalSpace()J" => Value::Long(0),
             _ => return Ok(None),
         }));
     }

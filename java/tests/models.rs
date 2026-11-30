@@ -173,6 +173,28 @@ fn strings_builders_and_numbers() {
 }
 
 #[test]
+fn context_directories_are_device_files() {
+    let mut vm = vm();
+    // ActivityThread.currentApplication() hands native code a Context with no reference passed.
+    let app = call(&mut vm, CallKind::Static, "android/app/ActivityThread", "currentApplication", "()Landroid/app/Application;", None, &[]);
+    let app = app.object().expect("currentApplication returns an Application");
+    // The directory getters return java.io.File objects at device paths under the app data dir.
+    for (method, sub) in [("getCacheDir", "cache"), ("getFilesDir", "files"), ("getCodeCacheDir", "code_cache")] {
+        let dir = call(&mut vm, CallKind::Virtual, "android/content/Context", method, "()Ljava/io/File;", Some(app), &[]);
+        let path = call(&mut vm, CallKind::Virtual, "java/io/File", "getPath", "()Ljava/lang/String;", dir.object(), &[]);
+        assert_eq!(text(&vm, path), format!("/data/user/0/com.example.app/{sub}"));
+        let name = call(&mut vm, CallKind::Virtual, "java/io/File", "getName", "()Ljava/lang/String;", dir.object(), &[]);
+        assert_eq!(text(&vm, name), sub);
+        assert_eq!(call(&mut vm, CallKind::Virtual, "java/io/File", "mkdirs", "()Z", dir.object(), &[]), Value::Boolean(true));
+    }
+    // getDatabasePath joins the database name under databases/.
+    let name = string(&mut vm, "prefs.db");
+    let db = call(&mut vm, CallKind::Virtual, "android/content/Context", "getDatabasePath", "(Ljava/lang/String;)Ljava/io/File;", Some(app), &[name]);
+    let path = call(&mut vm, CallKind::Virtual, "java/io/File", "getAbsolutePath", "()Ljava/lang/String;", db.object(), &[]);
+    assert_eq!(text(&vm, path), "/data/user/0/com.example.app/databases/prefs.db");
+}
+
+#[test]
 fn unknown_methods_stay_unhandled() {
     let mut vm = vm();
     vm.policy = UnhandledPolicy::Stop;
