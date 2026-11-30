@@ -34,6 +34,9 @@ fn main() {
     options.library_dirs = dirs;
     options.kernel.echo_output = false;
     options.kernel.trace_files = std::env::var("PROBE_TRACE").is_ok();
+    // PROBE_SYSCALLS traces every guest syscall (name, args, PC): the way to see what a library did
+    // right before it aborted, since a bare "killed by signal N" names neither the call nor the PC.
+    options.kernel.trace_syscalls = std::env::var("PROBE_SYSCALLS").is_ok();
     options.budget = 2_000_000_000;
     let record_and_continue = std::env::var("PROBE_ZERO").is_ok();
     let mut emu = Emulator::new(options).expect("emulator");
