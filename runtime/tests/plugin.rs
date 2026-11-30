@@ -95,6 +95,18 @@ fn run(arch: Arch) {
         .object()
         .expect("object");
     assert_eq!(emu.vm.string(label).as_deref(), Some("cmd-7000")); // doCommand(7,0) = 7000
+
+    // reverse(String): a String in and out, read through String.length/charAt and rebuilt with
+    // StringBuilder — the model methods a plugin uses to canonicalize its input, from bytecode.
+    let input = emu.vm.new_string("abc123");
+    emu.vm.pin(input);
+    let reversed = emu
+        .run_dex_static(&dex, "Lplugin/Orchestrator;", "reverse", &[Value::Object(input)])
+        .unwrap_or_else(|e| panic!("{e}\n{}", emu.summary()))
+        .expect("String result")
+        .object()
+        .expect("object");
+    assert_eq!(emu.vm.string(reversed).as_deref(), Some("321cba"));
 }
 
 /// The real F10 shape: the dex is not read from disk by the host but lies in guest memory (as a

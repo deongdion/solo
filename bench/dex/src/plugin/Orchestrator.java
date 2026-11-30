@@ -40,6 +40,16 @@ public class Orchestrator {
         return "cmd-" + doCommand(n, 0);
     }
 
+    // A String in, a String out: the plugin reads the argument through String model methods
+    // (length, charAt) and builds the result with StringBuilder, all driven from bytecode.
+    public static String reverse(String s) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = s.length() - 1; i >= 0; i--) {
+            sb.append(s.charAt(i));
+        }
+        return sb.toString();
+    }
+
     public static int collect(byte[] data) {
         Accumulator acc = new Accumulator();
         for (int i = 0; i < data.length; i++) {

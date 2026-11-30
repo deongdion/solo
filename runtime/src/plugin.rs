@@ -61,6 +61,10 @@ impl Runtime for EmuRuntime<'_> {
         let class_id = self.emu.vm.class(&internal);
         let index = self.emu.vm.method_id(class_id, name, descriptor, false).ok_or_else(|| format!("bad descriptor {descriptor}"))?;
         let method = self.emu.vm.method(index).ok_or("no such method")?.clone();
+        // The JNI call path coerces arguments to the declared parameter types as it reads them; a
+        // direct handler call must do the same, so a model sees e.g. append(C) with a Value::Char
+        // rather than the raw int the interpreter holds in the register.
+        let values: Vec<Value> = values.into_iter().zip(&method.sig.params).map(|(v, t)| v.coerce(t)).collect();
         let result = self.emu.vm.invoke(kind, &method, Some(this), &values).map_err(|e| e.to_string())?;
         if let Some(exc) = self.emu.vm.pending.take() {
             return Err(format!("Java exception: {}", self.emu.vm.describe_throwable(exc)));
